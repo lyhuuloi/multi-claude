@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { linkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { PrivateIO, sameImage } from './private-io.js';
+import { PrivateIO, sameSnapshot } from './private-io.js';
 import type { FileImage } from './private-io.js';
 import { nativeIdentities } from './machine-services.js';
 import type { IdentityService } from './machine-services.js';
@@ -105,7 +105,7 @@ export class LeaseManager {
       image: installed.image,
       release: () => {
         const current = this.read(path);
-        if (!current || current.owner.token !== owner.token || !sameImage(current.image,
+        if (!current || current.owner.token !== owner.token || !sameSnapshot(current.image,
           installed.image)) {
           throw new Problem('lease-replaced',
             'Lock release refused because its owner or inode changed.');
@@ -138,7 +138,7 @@ export class LeaseManager {
     const guard = await this.enter(`${path}.reclaim`, { ...owner, token: randomUUID() }, depth + 1);
     try {
       const now = this.read(path);
-      if (now && sameImage(now.image, prior.image) && now.owner.token === prior.owner.token && await
+      if (now && sameSnapshot(now.image, prior.image) && now.owner.token === prior.owner.token && await
         this.stale(now.owner)) {
         this.io.remove(path,
           now.image);
