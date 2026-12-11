@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { lifecycleFixture } from './lifecycle-support.js';
 import { installProfile, profileFixture } from './support.js';
 import { approveTree } from '../src/approved-tree.js';
 import { ChangeRecord } from '../src/change-records.js';
-import { sameVolumeDevice, volumeUuidForPath } from '../src/machine-services.js';
+import { sameVolumeDevice, validVolume, volumeUuidForPath } from '../src/machine-services.js';
+import { Exit } from '../src/outcomes.js';
 import { CatalogSession } from '../src/profile-actions.js';
 import { PrivateIO, cleanSealedTree, sameDeviceField, sameImage, sameSnapshot, sameTreeManifest, treeManifest } from '../src/private-io.js';
 
@@ -81,20 +82,85 @@ test('r1 P1: a cached volume UUID expires, so a reused st_dev is looked up again
   assert.equal(volumeUuidForPath(dir, device, () => 50_001), live, 'a failed lookup is not cached');
 });
 
-test('pre-r2 P1: a symlink to another volume never answers or poisons the cache for its own st_dev', () => {
+test('T2 T-P21a real lookup: link entries carry the volume that holds the link, on the live volume', () => {
   const dir = sandbox(), io = new PrivateIO(), tree = join(dir, 'stage');
   mkdirSync(tree, { mode: 0o700 });
   io.write(join(tree, 'c.txt'), Buffer.from('c\n'), null);
-  const target = '/System/Library', link = join(tree, 'b-link');
-  symlinkSync(target, link);
-  const device = String(lstatSync(link).dev);
-  if (existsSync(target) && String(statSync(target).dev) !== device) {
-    assert.equal(volumeUuidForPath(link, device, () => 70_000), null, 'df resolved the link to another volume');
-  }
-  const live = volumeUuidForPath(tree, device, () => 70_001);
-  assert.ok(live);
+  symlinkSync('/System/Library', join(tree, 'b-link'));
+  const live = volumeUuidForPath(tree, String(lstatSync(tree).dev), () => 70_001);
+  assert.ok(validVolume(live), 'the real df/diskutil lookup answers a valid volume UUID');
   const manifest = treeManifest(tree, io);
   assert.deepEqual([...new Set(manifest.map(e => e.volume))], [live], 'link entries carry the volume that holds the link');
+});
+
+const cannedRun = (plist: string, counter: { diskutil: number }, df = 0, diskutil = 0) => (file: string) => {
+  if (file === '/bin/df') return { status: df, stdout: 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk9s1 1 1 1 1% /fake\n' };
+  counter.diskutil++;
+  return { status: diskutil, stdout: plist };
+};
+
+test('T0 T-P21a: a df mount on another st_dev answers null without asking diskutil, and stats the df mount, not the path', () => {
+  const counter = { diskutil: 0 }, stats: string[] = [];
+  const plist = '<key>VolumeUUID</key>\n<string>ABCDEF01-2345-4678-89AB-CDEF01234567</string>';
+  const result = volumeUuidForPath('/any', '900000000001', () => 1e12, cannedRun(plist, counter), m => { stats.push(m); return '424242'; });
+  assert.equal(result, null);
+  assert.equal(counter.diskutil, 0, 'diskutil is never asked before the onDevice gate');
+  assert.deepEqual(stats, ['/fake'], 'the df mount is statted, not the looked-up path');
+});
+
+test('T1 T-P21a positive control: a df mount on the same st_dev answers the lower-cased diskutil UUID', () => {
+  const counter = { diskutil: 0 };
+  const plist = '<dict>\n<key>VolumeUUID</key>\n<string>ABCDEF01-2345-4678-89AB-CDEF01234567</string>\n</dict>';
+  const result = volumeUuidForPath('/any', '900000000002', () => 1e12, cannedRun(plist, counter), () => '900000000002');
+  assert.equal(result, 'abcdef01-2345-4678-89ab-cdef01234567');
+  assert.equal(counter.diskutil, 1);
+});
+
+test('T11 T-P21a: a throwing mount stat, a failed df, or a failed diskutil answers null', () => {
+  const plist = '<key>VolumeUUID</key>\n<string>ABCDEF01-2345-4678-89AB-CDEF01234567</string>', c = { diskutil: 0 };
+  assert.equal(volumeUuidForPath('/any', '900000000003', () => 1e12, cannedRun(plist, c), () => { throw new Error('gone'); }), null);
+  assert.equal(c.diskutil, 0, 'a throwing mount stat never reaches diskutil');
+  assert.equal(volumeUuidForPath('/any', '900000000004', () => 1e12, cannedRun(plist, c, 1), () => '900000000004'), null);
+  assert.equal(c.diskutil, 0, 'a failed df never reaches diskutil');
+  assert.equal(volumeUuidForPath('/any', '900000000005', () => 1e12, cannedRun(plist, c, 0, 1), () => '900000000005'), null);
+  assert.equal(c.diskutil, 1);
+});
+
+test('T3 T-P21b: treeManifest looks up a link entry by its directory through io.volume', () => {
+  const dir = sandbox(), tree = join(dir, 'stage'), seen: string[] = [];
+  const uuid = '11111111-1111-4111-8111-111111111111';
+  const io = new PrivateIO(undefined, { volume: p => { seen.push(p); return uuid; } });
+  mkdirSync(tree, { mode: 0o700 });
+  new PrivateIO().write(join(tree, 'c.txt'), Buffer.from('c\n'), null);
+  symlinkSync('/nonexistent', join(tree, 'b-link'));
+  seen.length = 0;
+  const manifest = treeManifest(tree, io);
+  assert.ok(seen.includes(tree), 'the link entry is looked up by the directory that holds it');
+  assert.ok(!seen.includes(join(tree, 'b-link')), 'the link path itself is never looked up');
+  assert.equal(manifest.length, 3);
+  assert.ok(manifest.every(e => e.volume === uuid), 'every entry carries the io.volume answer');
+});
+
+test('T10 T-P21c: every volume lookup routes through io.volume, and cleanSealedTree looks up a link by its directory', () => {
+  const dir = sandbox(), seen: string[] = [], uuid = '44444444-4444-4444-8444-444444444444';
+  const io = new PrivateIO(undefined, { volume: p => { seen.push(p); return uuid; } });
+  const via = (fn: () => unknown) => { seen.length = 0; fn(); return [...seen]; };
+  const recovery = join(dir, 'recovery'), root = join(dir, 'root'), sub = join(root, 'sub'), excl = join(root, 'excl'), file = join(root, 'f.json');
+  [recovery, root].forEach(d => mkdirSync(d, { mode: 0o700 }));
+  const o = ChangeRecord.begin(io, recovery, [sub, excl, file], () => {}, null), s = lstatSync(root, { bigint: true });
+  assert.ok(via(() => o.pinRoot(root, String(s.dev), String(s.ino))).includes(root), 'pinRoot');
+  assert.ok(via(() => o.createDirectory(sub)).includes(sub), 'createDirectory');
+  assert.ok(via(() => o.createExclusiveDirectory(excl)).includes(excl), 'createExclusiveDirectory');
+  assert.ok(via(() => o.write(file, '{}\n')).includes(root), 'checkGuards');
+  assert.deepEqual(via(() => assert.equal(o.rollback(), Exit.ok)).filter(p => p === sub || p === excl), [excl, sub], 'rollback directory check');
+  const tree = join(dir, 'stage'), link = join(tree, 'b-link');
+  mkdirSync(tree, { mode: 0o700 });
+  io.write(join(tree, 'c.txt'), Buffer.from('c\n'), null);
+  symlinkSync('/nonexistent', link);
+  const manifest = treeManifest(tree, io), looked = via(() => cleanSealedTree(tree, manifest, io));
+  assert.equal(looked.filter(p => p === join(tree, 'c.txt')).length, 2, 'treeManifest and the entry check both use io.volume');
+  assert.ok(!looked.includes(link), 'a link entry is looked up by the directory that holds it');
+  assert.equal(existsSync(tree), false);
 });
 
 test('retained FileImage survives reboot st_dev renumbering when volume UUID matches and refuses mismatch or missing volume on identical content', () => {

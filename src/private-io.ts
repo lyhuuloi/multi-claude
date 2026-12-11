@@ -52,8 +52,8 @@ function regular(s: BigIntStats, uid: number): void {
       'The file must be regular, owner-controlled and single-linked.');
   }
 }
-function image(s: BigIntStats, bytes: Buffer, path: string): FileImage {
-  const device = String(s.dev), volume = volumeUuidForPath(path, device);
+function image(s: BigIntStats, bytes: Buffer, path: string, lookup: (path: string, device: string) => string | null): FileImage {
+  const device = String(s.dev), volume = lookup(path, device);
   return {
     device, ...(volume ? { volume } : {}), inode: String(s.ino), uid: Number(s.uid),
     mode: Number(s.mode & 0o777n), size: String(s.size), modified: String(s.mtimeNs), changed: String(s.ctimeNs), digest: digest(bytes),
@@ -61,11 +61,13 @@ function image(s: BigIntStats, bytes: Buffer, path: string): FileImage {
 }
 export interface IOHooks {
   afterOpen?: (path: string, purpose: 'read' | 'append') => void;
-  beforeRename?: (path: string) => void
+  beforeRename?: (path: string) => void;
+  volume?: (path: string, device: string) => string | null
 }
 export class PrivateIO {
   constructor(readonly guard = new LocationGuard(), private readonly hooks: IOHooks = {}) {
   }
+  volume = (path: string, device: string): string | null => (this.hooks.volume ?? volumeUuidForPath)(path, device);
   private readableParents(path: string): void {
     let p = basename(path) === 'Icon\r' ? protectedPath(dirname(path)) : dirname(protectedPath(path));
     for (;;) {
@@ -130,7 +132,7 @@ export class PrivateIO {
         throw new Problem('file-changed',
           'The file changed while reading.');
       }
-      return { bytes, image: image(after, bytes, path) };
+      return { bytes, image: image(after, bytes, path, this.volume) };
     } finally {
       closeSync(fd);
     }
@@ -358,7 +360,7 @@ export function treeManifest(root: string, io: PrivateIO): TreeEntry[] {
     if (!kind) {
       throw new Problem('tree-kind', 'The tree contains an unsupported entry.');
     }
-    const device = String(s.dev), volume = volumeUuidForPath(kind === 'link' ? dirname(path) : path, device);
+    const device = String(s.dev), volume = io.volume(kind === 'link' ? dirname(path) : path, device);
     result.push({
       name, kind, device, ...(volume ? { volume } : {}), inode: String(s.ino), uid: String(s.uid), mode: String(s.mode),
       size: String(s.size), modified: String(s.mtimeNs), changed: String(s.ctimeNs),
@@ -408,14 +410,14 @@ export function cleanSealedTree(root: string, manifest: TreeEntry[], io: Private
     io.guard.recheck(parents);
     const rootNow = lstatSync(root, { bigint: true }),
     rootEntry = manifest.find(e => e.name === '');
-    if (!rootEntry || !rootNow.isDirectory() || !sameVolumeDevice(root, String(rootNow.dev), rootEntry.device, rootEntry.volume) || String(rootNow.ino) !== rootEntry.inode) {
+    if (!rootEntry || !rootNow.isDirectory() || !sameVolumeDevice(root, String(rootNow.dev), rootEntry.device, rootEntry.volume, io.volume) || String(rootNow.ino) !== rootEntry.inode) {
       throw new Problem('tree-conflict',
         'The staging root was substituted.');
     }
     const path = entry.name ? join(root, entry.name) : root;
     io.guard.chain(dirname(path), entry.name ? root : undefined);
     const s = lstatSync(path, { bigint: true });
-    if (!sameVolumeDevice(path, String(s.dev), entry.device, entry.volume) || String(s.ino) !== entry.inode || String(s.uid) !== entry.uid || String(s.mode) !== entry.mode) {
+    if (!sameVolumeDevice(entry.kind === 'link' ? dirname(path) : path, String(s.dev), entry.device, entry.volume, io.volume) || String(s.ino) !== entry.inode || String(s.uid) !== entry.uid || String(s.mode) !== entry.mode) {
       throw new Problem('tree-conflict',
         'A staging entry was substituted.');
     }
