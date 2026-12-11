@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { lifecycleFixture } from './lifecycle-support.js';
 import { installProfile, profileFixture } from './support.js';
 import { approveTree } from '../src/approved-tree.js';
 import { ChangeRecord } from '../src/change-records.js';
+import type { OperationRecord } from '../src/change-records.js';
 import { sameVolumeDevice, validVolume, volumeUuidForPath } from '../src/machine-services.js';
 import { Exit } from '../src/outcomes.js';
 import { CatalogSession } from '../src/profile-actions.js';
-import { PrivateIO, cleanSealedTree, sameDeviceField, sameImage, sameSnapshot, sameTreeManifest, treeManifest } from '../src/private-io.js';
+import { PrivateIO, cleanSealedTree, sameDeviceField, sameImage, sameSnapshot, sameSnapshotManifest, sameTreeManifest, treeManifest } from '../src/private-io.js';
+import type { TreeEntry } from '../src/private-io.js';
 
 const sandbox = () => profileFixture().home;
 
@@ -65,6 +67,17 @@ test('r1 P1s: a present recorded volume never falls back to st_dev, and a missin
   // Two snapshots from this process compare st_dev; a failed volume lookup on one of them is no evidence.
   assert.equal(sameSnapshot({ ...base, device: '7' }, { ...base, device: '7', volume: uuidA }), true);
   assert.equal(sameSnapshot({ ...base, device: '8', volume: uuidA }, { ...base, device: '7', volume: uuidA }), false);
+  // Volume is ignored only when one side lacks it: two valid differing volumes are evidence.
+  const uuidB = '22222222-2222-4222-8222-222222222222', e7 = { ...entry, device: '7' };
+  assert.equal(sameSnapshot({ ...base, device: '7', volume: uuidA }, { ...base, device: '7' }), true);
+  assert.equal(sameSnapshot({ ...base, device: '7', volume: uuidB }, { ...base, device: '7', volume: uuidA }), false);
+  assert.equal(sameSnapshotManifest([e7], [{ ...e7, volume: uuidA }]), true);
+  assert.equal(sameSnapshotManifest([{ ...e7, volume: uuidA }], [e7]), true);
+  assert.equal(sameSnapshotManifest([{ ...e7, volume: uuidB }], [{ ...e7, volume: uuidA }]), false);
+  assert.equal(sameSnapshotManifest([{ ...e7, device: '8' }], [e7]), false);
+  assert.equal(sameSnapshotManifest([e7], [e7, { ...e7, name: 'z' }]), false, 'a dropped trailing entry is a change');
+  const body = { digest: 'x', inode: '99', mode: '1', kind: 'link', uid: '99', size: '99', modified: '99', changed: '99', name: 'z' };
+  for (const [field, value] of Object.entries(body)) assert.equal(sameSnapshotManifest([{ ...e7, [field]: value }], [e7]), false, field);
   // Legacy record (volume omitted) still compares st_dev only.
   assert.equal(sameDeviceField({ device: '7', volume: uuidA }, { device: '7' }), true);
   assert.equal(sameDeviceField({ device: '9', volume: uuidA }, { device: '7' }), false);
@@ -93,8 +106,13 @@ test('T2 T-P21a real lookup: link entries carry the volume that holds the link, 
   assert.deepEqual([...new Set(manifest.map(e => e.volume))], [live], 'link entries carry the volume that holds the link');
 });
 
-const cannedRun = (plist: string, counter: { diskutil: number }, df = 0, diskutil = 0) => (file: string) => {
-  if (file === '/bin/df') return { status: df, stdout: 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk9s1 1 1 1 1% /fake\n' };
+const cannedRun = (plist: string, counter: { diskutil: number }, df = 0, diskutil = 0) => (file: string, args: string[]) => {
+  if (file === '/bin/df') {
+    assert.deepEqual(args, ['-P', '/any'], 'df is asked about the looked-up path');
+    return { status: df, stdout: 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk9s1 1 1 1 1% /fake\n' };
+  }
+  assert.equal(file, '/usr/sbin/diskutil');
+  assert.deepEqual(args, ['info', '-plist', '/dev/disk9s1'], 'diskutil is asked about the df device');
   counter.diskutil++;
   return { status: diskutil, stdout: plist };
 };
@@ -139,6 +157,130 @@ test('T3 T-P21b: treeManifest looks up a link entry by its directory through io.
   assert.ok(!seen.includes(join(tree, 'b-link')), 'the link path itself is never looked up');
   assert.equal(manifest.length, 3);
   assert.ok(manifest.every(e => e.volume === uuid), 'every entry carries the io.volume answer');
+  const sub = join(tree, 'sub');
+  mkdirSync(sub, { mode: 0o700 });
+  symlinkSync('/nonexistent', join(sub, 'n-link'));
+  seen.length = 0;
+  treeManifest(tree, io);
+  assert.equal(seen.filter(p => p === sub).length, 2, 'a nested link is looked up by tree/sub (plus sub itself), not the root');
+  assert.equal(seen.filter(p => p === tree).length, 2, 'the root answers for itself and its own link only');
+});
+
+// Same-process fixture: every lookup answers UUID until flipped (or until budget runs out), then null (df/diskutil failed).
+function flipFixture() {
+  const dir = sandbox(), work = join(dir, 'work'), recovery = join(dir, 'recovery');
+  [work, recovery].forEach(d => mkdirSync(d, { mode: 0o700 }));
+  const uuid = '33333333-3333-4333-8333-333333333333', state: { flipped: boolean; budget: number; on?: ((p: string) => void) | undefined } = { flipped: false, budget: Infinity };
+  const io = new PrivateIO(undefined, { volume: p => { state.on?.(p); return !state.flipped && state.budget-- > 0 ? uuid : null; } });
+  const op = (scope: string[]) => ChangeRecord.begin(io, recovery, scope, () => {}, null);
+  const put = (dir: string) => io.write(join(dir, 'item.txt'), Buffer.from('payload\n'), null);
+  const sealed = (o: ChangeRecord, stage: string) => {
+    o.createStaging(stage); put(stage); o.sealStaging(stage);
+    assert.ok(treeManifest(stage, io).every(e => e.volume === uuid));
+  };
+  const once = (path: string, fn: () => void) => { state.on = p => { if (p === path) { state.on = undefined; fn(); } }; };
+  return { work, io, state, op, put, sealed, once, stage: join(work, 'stage'), dest: join(work, 'dest') };
+}
+const rec = (o: ChangeRecord) => (o as unknown as { record: OperationRecord }).record;
+
+// Each change reaches its compare with the lookup failing. A removed trailing entry is cut from the recorded side when that is in memory
+// (on disk the parent directory's ctime would also change and hide a dropped length check).
+type Fixture = ReturnType<typeof flipFixture>;
+type Mutate = (tree: string, recorded?: TreeEntry[]) => void;
+const mutations: [string, Mutate][] = [
+  ['content', t => writeFileSync(join(t, 'item.txt'), 'PAYLOAD\n')],
+  ['removed trailing entry', (t, r) => r ? void r.push({ ...r.at(-1)!, name: 'zz' }) : unlinkSync(join(t, 'item.txt'))],
+  ['mode', t => chmodSync(join(t, 'item.txt'), 0o400)],
+];
+const moved = (f: Fixture, file = join(f.dest, 'x.json')) => {
+  const o = f.op([f.stage, f.dest, file]);
+  f.sealed(o, f.stage); o.moveTree(f.stage, f.dest); f.state.flipped = true;
+  return { o, write: () => o.write(file, '{}\n'), file };
+};
+const sites: [string, (f: Fixture, m: Mutate) => [() => void, RegExp]][] = [
+  [':426 enclosing stage', (f, m) => {
+    const sub = join(f.stage, 'sub'), o = f.op([f.stage, sub, f.dest]);
+    o.createStaging(f.stage); mkdirSync(sub, { mode: 0o700 }); f.put(sub); o.sealStaging(f.stage);
+    f.state.flipped = true; m(sub, rec(o).trees[0]!.manifest);
+    return [() => o.moveTree(sub, f.dest), /enclosing staging tree changed/];
+  }],
+  [':432 sealed stage', (f, m) => {
+    const o = f.op([f.stage, f.dest]);
+    f.sealed(o, f.stage); f.state.flipped = true; m(f.stage, rec(o).trees[0]!.manifest);
+    return [() => o.moveTree(f.stage, f.dest), /sealed staging tree changed/];
+  }],
+  [':461 source', (f, m) => {
+    const o = f.op([f.stage, f.dest]);
+    f.sealed(o, f.stage); f.state.budget = treeManifest(f.stage, f.io).length; f.once(f.dest, () => m(f.stage));
+    return [() => o.moveTree(f.stage, f.dest), /source tree changed/];
+  }],
+  ['approved-tree :34', (f, m) => {
+    const o = f.op([f.stage, f.dest]);
+    mkdirSync(f.stage, { mode: 0o700 }); f.put(f.stage);
+    const approval = approveTree(f.stage, f.io);
+    f.state.flipped = true; m(f.stage, approval.manifest);
+    return [() => o.moveTree(f.stage, f.dest, true, approval), /approved directory changed/];
+  }],
+  [':284 assertMoved', (f, m) => {
+    const { o, write } = moved(f);
+    m(f.dest, rec(o).moves[0]!.expected);
+    return [write, /moved tree changed outside/];
+  }],
+  ['refreshMoved sibling', (f, m) => {
+    const { write, file } = moved(f);
+    f.once(file, () => m(f.dest));
+    return [write, /cannot become operation-owned/];
+  }],
+];
+
+test('T4-T7 T-P23a-d: each same-process compare accepts an unchanged tree while the volume lookup fails everywhere; st_dev stays exact', () => {
+  for (const [site, arrange] of sites) {
+    const f = flipFixture(), [act] = arrange(f, () => {});
+    act();
+    assert.ok(existsSync(join(f.dest, 'item.txt')) && (f.state.flipped || f.state.budget < 0), site);
+  }
+  const f = flipFixture(), item = join(f.dest, 'item.txt'), { o } = moved(f, item);
+  o.remove(item);
+  assert.equal(existsSync(item), false, 'remove under a moved tree');
+  const g = flipFixture(), staged = g.op([g.stage, g.dest]);
+  g.sealed(staged, g.stage);
+  const entry = rec(staged).trees[0]!.manifest.at(-1)!; entry.device = String(BigInt(entry.device) + 1n);
+  assert.throws(() => staged.moveTree(g.stage, g.dest), /sealed staging tree changed/, 'st_dev is exact');
+});
+
+test('T9 T-P23f: an in-process tree change is still rejected at every same-process compare while the volume lookup fails', () => {
+  for (const [site, arrange] of sites) {
+    for (const [kind, mutate] of mutations) {
+      const f = flipFixture(), [act, message] = arrange(f, mutate);
+      assert.throws(act, message, `${site} / ${kind}`);
+      assert.ok(f.state.flipped || f.state.budget < 0, `${site} / ${kind}: the lookup failed`);
+    }
+  }
+  const f = flipFixture(), { o, write, file } = moved(f);
+  f.once(file, () => { const root = rec(o).moves[0]!.expected[0]!; root.device = String(BigInt(root.device) + 1n); });
+  assert.throws(write, /cannot become operation-owned/, 'refreshMoved ancestor device');
+  const g = flipFixture(), m = moved(g);
+  g.once(m.file, () => { const item = rec(m.o).moves[0]!.expected.find(e => e.name === 'item.txt')!; item.device = String(BigInt(item.device) + 1n); });
+  assert.throws(m.write, /cannot become operation-owned/, 'refreshMoved non-ancestor device');
+});
+
+test('P2-1: file images captured before the volume lookup fails still allow write, remove, and finish (own snapshots)', () => {
+  const f = flipFixture(), file = join(f.work, 'f.json');
+  f.io.write(file, '{"a":0}\n', null);
+  const o = f.op([file]);
+  o.capture(file);
+  f.state.flipped = true;
+  o.write(file, '{"a":1}\n');
+  o.remove(file);
+  assert.equal(existsSync(file), false);
+  assert.equal(o.rollback(), Exit.ok);
+  assert.equal(readFileSync(file, 'utf8'), '{"a":0}\n');
+  const g = flipFixture(), out = join(g.work, 'g.json'), p = g.op([out]);
+  p.write(out, '{}\n');
+  const remove = g.io.remove.bind(g.io);
+  g.io.remove = (path, expected, same) => { if (path.endsWith('operation.json')) g.state.flipped = true; remove(path, expected, same); };
+  assert.equal(p.finish(), Exit.ok);
+  assert.ok(g.state.flipped && !existsSync(p.directory), 'operation.json removed under a failing lookup');
 });
 
 test('T10 T-P21c: every volume lookup routes through io.volume, and cleanSealedTree looks up a link by its directory', () => {
@@ -153,14 +295,57 @@ test('T10 T-P21c: every volume lookup routes through io.volume, and cleanSealedT
   assert.ok(via(() => o.createExclusiveDirectory(excl)).includes(excl), 'createExclusiveDirectory');
   assert.ok(via(() => o.write(file, '{}\n')).includes(root), 'checkGuards');
   assert.deepEqual(via(() => assert.equal(o.rollback(), Exit.ok)).filter(p => p === sub || p === excl), [excl, sub], 'rollback directory check');
-  const tree = join(dir, 'stage'), link = join(tree, 'b-link');
+  const tree = join(dir, 'stage'), link = join(tree, 'b-link'), nested = join(tree, 'sub'), c = join(tree, 'c.txt');
   mkdirSync(tree, { mode: 0o700 });
-  io.write(join(tree, 'c.txt'), Buffer.from('c\n'), null);
+  // FileImage volume comes from io.volume (a fake UUID no real lookup answers), through read and snapshot alike.
+  assert.equal(io.write(c, Buffer.from('c\n'), null).volume, uuid, 'write');
+  assert.ok(via(() => assert.equal(io.read(c)!.image.volume, uuid, 'read')).includes(c));
+  assert.ok(via(() => assert.equal(io.snapshot(c)!.volume, uuid, 'snapshot')).includes(c));
   symlinkSync('/nonexistent', link);
+  mkdirSync(nested, { mode: 0o700 });
+  symlinkSync('/nonexistent', join(nested, 'n-link'));
   const manifest = treeManifest(tree, io), looked = via(() => cleanSealedTree(tree, manifest, io));
-  assert.equal(looked.filter(p => p === join(tree, 'c.txt')).length, 2, 'treeManifest and the entry check both use io.volume');
-  assert.ok(!looked.includes(link), 'a link entry is looked up by the directory that holds it');
+  assert.equal(looked.filter(p => p === c).length, 2, 'treeManifest and the entry check both use io.volume');
+  assert.ok(!looked.includes(link) && !looked.includes(join(nested, 'n-link')), 'a link entry is looked up by the directory that holds it');
+  assert.equal(looked.filter(p => p === nested).length, 4, 'a nested link is looked up by tree/sub, not the root, in both passes');
   assert.equal(existsSync(tree), false);
+});
+
+test('T8 T-P23e: a loaded record stays directional, so a renumbered st_dev with the same volume rolls back', async () => {
+  const dir = sandbox(), io = new PrivateIO(), recovery = join(dir, 'recovery'), nd = join(dir, 'nd'), ex = join(dir, 'ex');
+  const stage = join(dir, 'stage'), dest = join(dir, 'dest'), file = join(dest, 'produced.json');
+  mkdirSync(recovery, { mode: 0o700 });
+  const op = ChangeRecord.begin(io, recovery, [stage, dest, file, nd, ex], () => {}, null);
+  op.createStaging(stage);
+  io.write(join(stage, 'item.txt'), Buffer.from('payload\n'), null);
+  op.sealStaging(stage);
+  op.moveTree(stage, dest);
+  op.write(file, '{"produced":true}\n');
+  const opFile = join(op.directory, 'operation.json'), raw = readFileSync(opFile, 'utf8');
+  assert.ok(validVolume(JSON.parse(raw).moves[0].expected[0].volume), 'the record holds the live volume');
+  io.write(opFile, Buffer.from(withRenumberedDevice(raw)), io.snapshot(opFile));
+  const loaded = ChangeRecord.loadApplication(io, op.directory, null, p => p.startsWith(dir), () => {});
+  // A loaded record may only pin, roll back or finish: same-process compares never meet a retained manifest.
+  const ro = (e: { kind?: string }) => e.kind === 'recovery-only';
+  for (const act of [() => loaded.write(file, '{}'), () => loaded.remove(file), () => loaded.createDirectory(nd), () => loaded.createExclusiveDirectory(ex),
+    () => loaded.createStaging(join(dir, 's2')), () => loaded.sealStaging(stage), () => loaded.moveTree(dest, stage)]) assert.throws(act, ro);
+  await assert.rejects(loaded.externalFile(file, async () => {}), ro);
+  assert.equal(existsSync(nd) || existsSync(ex), false, 'a refused entry changes nothing');
+  assert.equal(loaded.rollback(), Exit.ok);
+  assert.equal(existsSync(file), false);
+  assert.equal(existsSync(dest), false);
+  assert.equal(existsSync(stage), false);
+});
+
+test('T8b: a loaded record can still pin its root and finish', () => {
+  const dir = sandbox(), io = new PrivateIO(), recovery = join(dir, 'recovery'), file = join(dir, 'f.json');
+  mkdirSync(recovery, { mode: 0o700 });
+  const op = ChangeRecord.begin(io, recovery, [file], () => {}, null);
+  op.write(file, '{}\n');
+  const loaded = ChangeRecord.loadApplication(io, op.directory, null, p => p.startsWith(dir), () => {});
+  loaded.pinRoot(dir, '1', '1');
+  assert.equal(loaded.finish(), Exit.ok);
+  assert.equal(existsSync(op.directory), false);
 });
 
 test('retained FileImage survives reboot st_dev renumbering when volume UUID matches and refuses mismatch or missing volume on identical content', () => {

@@ -1,6 +1,6 @@
 import { canonicalLocation } from './location-guard.js';
 import type { DirectoryStamp } from './location-guard.js';
-import { PrivateIO, treeManifest } from './private-io.js';
+import { PrivateIO, sameSnapshotManifest, treeManifest } from './private-io.js';
 import type { TreeEntry } from './private-io.js';
 import { verifyRoot } from './profile-catalog.js';
 import type { RootEvidence } from './profile-catalog.js';
@@ -31,7 +31,7 @@ export function assertApprovedTree(location: string, approval: ApprovedTree, io:
     verifyRoot(approval.root, io);
   }
   if (canonicalLocation(location) !== approval.location
-    || JSON.stringify(treeManifest(location, io)) !== JSON.stringify(approval.manifest)) {
+    || !sameSnapshotManifest(treeManifest(location, io), approval.manifest)) {
     throw new Problem('tree-approval', 'The approved directory changed or was substituted; it was left untouched.');
   }
 }

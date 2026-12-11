@@ -3,7 +3,7 @@ import type { ApprovedTree } from './approved-tree.js';
 import { randomUUID } from 'node:crypto';
 import { join, dirname, basename } from 'node:path';
 import { lstatSync, rmdirSync, readdirSync, renameSync, readlinkSync, unlinkSync } from 'node:fs';
-import { PrivateIO, sameDeviceField, sameImage, sameTreeEntry, sameTreeManifest, digest, treeManifest, cleanSealedTree } from './private-io.js';
+import { PrivateIO, sameDeviceField, sameEntryBody, sameImage, sameSnapshot, sameSnapshotDevice, sameSnapshotManifest, sameTreeManifest, digest, treeManifest, cleanSealedTree } from './private-io.js';
 import type { Profile } from './profile-catalog.js';
 import type { FileImage, TreeEntry } from './private-io.js';
 import { sameVolumeDevice } from './machine-services.js';
@@ -75,6 +75,18 @@ export class ChangeRecord {
   } | undefined;
   private readonly record: OperationRecord;
   readonly directory: string;
+  // Only a record loaded from disk may span a reboot. Same-process compares (exact st_dev; volume ignored when one side
+  // lacks it): moveTree's enclosing/sealed/source checks, assertApprovedTree, assertMoved, refreshMoved of a begun record,
+  // the file.expected checks in write/remove/externalFile, and recordImage in persist/finish. On a loaded record fresh()
+  // refuses write, remove, externalFile, createDirectory, createExclusiveDirectory (all via assertMoved), createStaging,
+  // sealStaging and moveTree, so each of those compares sees only this process's own snapshots. Still directional: a
+  // caller-supplied `expected` in write, and refreshMoved of a loaded record (reached from rollback). Unchanged
+  // (follow-up): in-process rollback/finish/cleanSealedTree compares, desktop-transfer.ts:136-137, desktop-policy.ts:130,
+  // transfer-actions.ts:84.
+  private readonly loadedFromDisk: boolean;
+  private fresh(): void {
+    if (this.loadedFromDisk) throw new Problem('recovery-only', 'A recovered operation can only be rolled back or finished.', Exit.recovery);
+  }
   private constructor(
     readonly io: PrivateIO,
     recovery: string,
@@ -83,6 +95,7 @@ export class ChangeRecord {
     profileId: string | null,
     loaded?: { directory: string; record: OperationRecord; image: FileImage },
   ) {
+    this.loadedFromDisk = !!loaded;
     if (loaded) {
       this.directory = loaded.directory;
       this.record = loaded.record;
@@ -194,7 +207,7 @@ export class ChangeRecord {
     this.assertMoved(path);
     this.capture(path);
     const file = this.record.files.find(value => value.path === path)!;
-    this.io.assertImage(path, file.expected);
+    this.io.assertImage(path, file.expected, sameSnapshot);
     file.uncertain = true;
     this.persist();
     await action();
@@ -210,13 +223,13 @@ export class ChangeRecord {
     this.assertMoved(path);
     this.capture(path);
     const file = this.record.files.find(value => value.path === path)!;
-    this.io.assertImage(path, file.expected);
+    this.io.assertImage(path, file.expected, sameSnapshot);
     if (!file.expected) {
       return;
     }
     file.uncertain = true;
     this.persist();
-    this.io.remove(path, file.expected);
+    this.io.remove(path, file.expected, sameSnapshot);
     file.expected = null;
     file.produced = true;
     file.uncertain = false;
@@ -238,7 +251,7 @@ export class ChangeRecord {
     this.checkRoot();
     this.recordImage = this.io.write(
       join(this.directory, 'operation.json'), JSON.stringify(this.record, null, 2) + '\n',
-      this.recordImage,
+      this.recordImage, 0o600, sameSnapshot,
     );
   }
   allow(path: string): void {
@@ -279,9 +292,10 @@ export class ChangeRecord {
     this.persist();
   }
   private assertMoved(path: string): void {
+    this.fresh();
     for (const move of this.record.moves) {
       if (move.installed && path.startsWith(move.to + '/')) {
-        if (JSON.stringify(treeManifest(move.to, this.io)) !== JSON.stringify(move.expected)) {
+        if (!sameSnapshotManifest(treeManifest(move.to, this.io), move.expected)) {
           throw new Problem('move-conflict', 'The moved tree changed outside this operation.');
         }
       }
@@ -293,6 +307,7 @@ export class ChangeRecord {
         continue;
       }
       const target = path.slice(move.to.length + 1);
+      const dev = this.loadedFromDisk ? sameDeviceField : sameSnapshotDevice;
       const current = treeManifest(move.to, this.io);
       const before = new Map(move.expected.map(entry => [entry.name, entry]));
       const after = new Map(current.map(entry => [entry.name, entry]));
@@ -304,8 +319,8 @@ export class ChangeRecord {
         const next = after.get(name);
         const ancestor = name === '' || target.startsWith(name + '/');
         const validAncestor = ancestor && old?.kind === 'directory' && next?.kind === 'directory'
-        && sameDeviceField(next, old) && old.inode === next.inode && old.uid === next.uid && old.mode === next.mode;
-        if (!validAncestor && (!old || !next || !sameTreeEntry(next, old))) {
+        && dev(next, old) && old.inode === next.inode && old.uid === next.uid && old.mode === next.mode;
+        if (!validAncestor && (!old || !next || !(dev(next, old) && sameEntryBody(next, old)))) {
           throw new Problem('move-conflict', 'A concurrent tree change cannot become operation-owned.');
         }
       }
@@ -320,21 +335,21 @@ export class ChangeRecord {
     }
     this.capture(path);
     const file = this.record.files.find(value => value.path === path)!;
-    this.io.assertImage(path, file.expected);
+    this.io.assertImage(path, file.expected, sameSnapshot);
     file.uncertain = true;
     this.persist();
     try {
       if (expected !== undefined) {
         this.io.assertImage(path, expected);
       }
-      file.expected = this.io.write(path, bytes, file.expected, mode ?? file.before?.mode ?? 0o600);
+      file.expected = this.io.write(path, bytes, file.expected, mode ?? file.before?.mode ?? 0o600, sameSnapshot);
       file.produced = true;
       file.uncertain = false;
       this.refreshMoved(path);
       this.persist();
     } catch (error) {
       this.checkGuards(path);
-      if (sameImage(this.io.snapshot(path), file.expected)) {
+      if (sameSnapshot(this.io.snapshot(path), file.expected)) {
         file.uncertain = false;
         this.persist();
       }
@@ -379,6 +394,7 @@ export class ChangeRecord {
     }
   }
   createStaging(path: string): void {
+    this.fresh();
     this.checkScope(path);
     this.io.guard.parents(path);
     try {
@@ -398,6 +414,7 @@ export class ChangeRecord {
     this.persist();
   }
   sealStaging(path: string): void {
+    this.fresh();
     this.checkScope(path);
     const owned = this.record.trees.find(tree => tree.path === path);
     if (!owned || owned.state === 'planned' || owned.state === 'installed') {
@@ -414,6 +431,7 @@ export class ChangeRecord {
     this.persist();
   }
   moveTree(from: string, to: string, discard = false, approval?: ApprovedTree): void {
+    this.fresh();
     this.checkScope(from);
     this.checkScope(to);
     const parents = [...this.io.guard.parents(from), ...this.io.guard.parents(to)];
@@ -423,13 +441,13 @@ export class ChangeRecord {
     const before = treeManifest(from, this.io);
     const enclosing = this.record.trees.filter(tree => from.startsWith(tree.path + '/'));
     for (const tree of enclosing) {
-      if (JSON.stringify(treeManifest(tree.path, this.io)) !== JSON.stringify(tree.manifest)) {
+      if (!sameSnapshotManifest(treeManifest(tree.path, this.io), tree.manifest)) {
         throw new Problem('stage-conflict', 'The enclosing staging tree changed before installation.');
       }
     }
     const ownedStage = this.record.trees.find(tree => tree.path === from);
     if (ownedStage && (ownedStage.state !== 'sealed'
-      || JSON.stringify(ownedStage.manifest) !== JSON.stringify(before))) {
+      || !sameSnapshotManifest(before, ownedStage.manifest))) {
       throw new Problem('stage-conflict', 'The sealed staging tree changed before installation.');
     }
     if (!approval && !ownedStage && !enclosing.length) {
@@ -458,7 +476,7 @@ export class ChangeRecord {
       this.persist();
       destination = this.createExclusiveDirectory(to);
       this.io.guard.recheck(parents);
-      if (JSON.stringify(treeManifest(from, this.io)) !== JSON.stringify(before)) {
+      if (!sameSnapshotManifest(treeManifest(from, this.io), before)) {
         throw new Problem('move-conflict', 'The source tree changed before its move.');
       }
       if (approval) {
@@ -720,7 +738,7 @@ export class ChangeRecord {
           this.io.remove(path, this.io.snapshot(path)!);
         }
       }
-      this.io.remove(join(this.directory, 'operation.json'), this.recordImage!);
+      this.io.remove(join(this.directory, 'operation.json'), this.recordImage!, sameSnapshot);
       this.checkRoot();
       rmdirSync(this.directory);
       this.io.flushDirectory(dirname(this.directory));
