@@ -304,8 +304,8 @@ export class ChangeRecord {
         const next = after.get(name);
         const ancestor = name === '' || target.startsWith(name + '/');
         const validAncestor = ancestor && old?.kind === 'directory' && next?.kind === 'directory'
-        && sameDeviceField(old, next) && old.inode === next.inode && old.uid === next.uid && old.mode === next.mode;
-        if (!validAncestor && (!old || !next || !sameTreeEntry(old, next))) {
+        && sameDeviceField(next, old) && old.inode === next.inode && old.uid === next.uid && old.mode === next.mode;
+        if (!validAncestor && (!old || !next || !sameTreeEntry(next, old))) {
           throw new Problem('move-conflict', 'A concurrent tree change cannot become operation-owned.');
         }
       }

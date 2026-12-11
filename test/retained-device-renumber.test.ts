@@ -45,6 +45,37 @@ test('P1-1: sameVolumeDevice enforces recorded volume UUID even when st_dev is n
   assert.equal(sameDeviceField({ device: '7', volume: uuidB }, { device: '7', volume: uuidA }), false);
 });
 
+test('r1 P1s: a present recorded volume never falls back to st_dev, and a missing live volume is refused', () => {
+  const uuidA = '11111111-1111-4111-8111-111111111111';
+  let calls = 0;
+  const counted = (value: string | null) => () => { calls++; return value; };
+  for (const bad of ['', null, 'not-a-uuid', 'ABCDEF01-1111-4111-8111-111111111111']) {
+    assert.equal(sameVolumeDevice('/synthetic/root', '7', '7', bad as string | null, counted(uuidA)), false, `recorded volume ${String(bad)}`);
+    assert.equal(sameDeviceField({ device: '7', volume: uuidA }, { device: '7', volume: bad as string | null }), false);
+  }
+  assert.equal(calls, 0, 'a malformed recorded volume is refused before any live lookup');
+  // Live volume unavailable (df/diskutil failed) while the record holds a UUID: refuse even on equal st_dev.
+  assert.equal(sameDeviceField({ device: '7' }, { device: '7', volume: uuidA }), false);
+  const base = { inode: '9', uid: 501, mode: 0o600, size: '1', modified: '1', changed: '1', digest: 'd' };
+  assert.equal(sameImage({ ...base, device: '7' }, { ...base, device: '7', volume: uuidA }), false);
+  const entry = { name: '', kind: 'directory' as const, inode: '9', uid: '501', mode: '16832', size: '0', modified: '1', changed: '1', digest: '' };
+  assert.equal(sameTreeManifest([{ ...entry, device: '7' }], [{ ...entry, device: '7', volume: uuidA }]), false);
+  // Legacy record (volume omitted) still compares st_dev only.
+  assert.equal(sameDeviceField({ device: '7', volume: uuidA }, { device: '7' }), true);
+  assert.equal(sameDeviceField({ device: '9', volume: uuidA }, { device: '7' }), false);
+});
+
+test('r1 P1: a cached volume UUID expires, so a reused st_dev is looked up again', () => {
+  const dir = sandbox(), device = String(lstatSync(dir).dev), gone = '/nonexistent/path';
+  const live = volumeUuidForPath(dir, device, () => 1_000);
+  assert.ok(live, 'live lookup works in the test boundary');
+  assert.equal(volumeUuidForPath(gone, device, () => 2_999), live, 'served from cache inside the TTL');
+  assert.equal(volumeUuidForPath(gone, device, () => 3_000), null, 'expired: looked up again, not reused');
+  assert.equal(volumeUuidForPath(dir, device, () => 10_000), live);
+  assert.equal(volumeUuidForPath(gone, device, () => 9_000), null, 'a clock that went back is not trusted');
+  assert.equal(volumeUuidForPath(gone, `${device}-other`, () => 10_000), null, 'failed lookups are not cached');
+});
+
 test('retained FileImage survives reboot st_dev renumbering when volume UUID matches and refuses mismatch or missing volume on identical content', () => {
   const dir = sandbox();
   const io = new PrivateIO();

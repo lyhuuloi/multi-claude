@@ -18,7 +18,7 @@ import {
 import { dirname, join, basename } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { LocationGuard, protectedPath } from './location-guard.js';
-import { sameVolumeDevice, volumeUuidForPath } from './machine-services.js';
+import { sameVolumeDevice, validVolume, volumeUuidForPath } from './machine-services.js';
 import { isMissing, Problem } from './outcomes.js';
 import type { BigIntStats } from 'node:fs';
 export interface FileImage {
@@ -37,8 +37,9 @@ export interface FileData {
   image: FileImage
 }
 export const digest = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
-export const sameDeviceField = (a: { device: string; volume?: string }, b: { device: string; volume?: string }): boolean =>
-  a.device === b.device ? (a.volume === undefined || b.volume === undefined || a.volume === b.volume) : Boolean(a.volume && a.volume === b.volume);
+// Directional: b is the recorded side. A recorded volume needs the same valid live volume; only an omitted one (legacy) compares st_dev.
+export const sameDeviceField = (a: { device: string; volume?: string | null }, b: { device: string; volume?: string | null }): boolean =>
+  b.volume === undefined ? a.device === b.device : validVolume(b.volume) && a.volume === b.volume;
 export const sameImage = (a: FileImage | null, b: FileImage | null): boolean =>
   !a || !b ? a === b : sameDeviceField(a, b) && a.inode === b.inode && a.uid === b.uid && a.mode === b.mode && a.size === b.size && a.modified === b.modified && a.changed === b.changed && a.digest === b.digest;
 function regular(s: BigIntStats, uid: number): void {

@@ -85,18 +85,24 @@ export function executableCandidates(name: 'node' | 'claude' | 'gh', path: strin
   }
   return result;
 }
-const volumeCache = new Map<string, string>();
-export function volumeUuidForPath(path: string, device: string): string | null {
-  const cached = volumeCache.get(device); if (cached !== undefined) return cached;
+const VOLUME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const validVolume = (value: unknown): value is string => typeof value === 'string' && VOLUME.test(value);
+// A reused st_dev may name another volume later, so a cached UUID lives only VOLUME_TTL_MS.
+const volumeCache = new Map<string, { id: string; at: number }>(), VOLUME_TTL_MS = 2000;
+export function volumeUuidForPath(path: string, device: string, now = Date.now): string | null {
+  const hit = volumeCache.get(device), at = now();
+  if (hit && at >= hit.at && at - hit.at < VOLUME_TTL_MS) return hit.id;
   const opt = { encoding: 'utf8' as const, timeout: 3000, maxBuffer: 65536, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' } };
   const df = spawnSync('/bin/df', ['-P', path], opt), fsDev = df.status === 0 ? df.stdout.trim().split('\n').at(-1)?.split(/\s+/)[0] : undefined;
   const info = fsDev && /^\/dev\/disk\d+(?:s\d+)*$/.test(fsDev) ? spawnSync('/usr/sbin/diskutil', ['info', '-plist', fsDev], opt) : null;
   const match = info?.status === 0 ? /<key>VolumeUUID<\/key>\s*<string>([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})<\/string>/.exec(info.stdout) : null;
-  if (!match) return null; const id = match[1]!.toLowerCase(); volumeCache.set(device, id); return id;
+  if (!match) return null; const id = match[1]!.toLowerCase(); volumeCache.set(device, { id, at }); return id;
 }
-export function sameVolumeDevice(path: string, liveDevice: string, recordedDevice: string, recordedVolume?: string, lookup = volumeUuidForPath): boolean {
-  if (recordedVolume) { const live = lookup(path, liveDevice); return Boolean(live && live === recordedVolume); }
-  return liveDevice === recordedDevice;
+// Only an omitted recorded volume (legacy record) falls back to st_dev; a present one ('', null, malformed) must be a valid UUID equal to the live one.
+export function sameVolumeDevice(path: string, liveDevice: string, recordedDevice: string, recordedVolume?: string | null, lookup = volumeUuidForPath): boolean {
+  if (recordedVolume === undefined) return liveDevice === recordedDevice;
+  if (!validVolume(recordedVolume)) return false;
+  const live = lookup(path, liveDevice); return live !== null && live === recordedVolume;
 }
 export function parentAclAllowsReplacement(path: string): boolean {
   if (process.platform !== 'darwin') {
