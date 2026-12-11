@@ -43,9 +43,12 @@ export const sameDeviceField = (a: { device: string; volume?: string | null }, b
 const sameFile = (a: FileImage, b: FileImage): boolean => a.inode === b.inode && a.uid === b.uid && a.mode === b.mode && a.size === b.size && a.modified === b.modified && a.changed === b.changed && a.digest === b.digest;
 export const sameImage = (a: FileImage | null, b: FileImage | null): boolean =>
   !a || !b ? a === b : sameDeviceField(a, b) && sameFile(a, b);
-// Two snapshots taken by this process (no reboot between): st_dev is exact; a failed volume lookup on either is not evidence.
+// Two snapshots taken by this process (no reboot between): st_dev is exact; a failed volume lookup on either side is not evidence,
+// but two differing volumes are.
+export const sameSnapshotDevice = (a: { device: string; volume?: string }, b: { device: string; volume?: string }): boolean =>
+  a.device === b.device && (!a.volume || !b.volume || a.volume === b.volume);
 export const sameSnapshot = (a: FileImage | null, b: FileImage | null): boolean =>
-  !a || !b ? a === b : a.device === b.device && sameFile(a, b);
+  !a || !b ? a === b : sameSnapshotDevice(a, b) && sameFile(a, b);
 function regular(s: BigIntStats, uid: number): void {
   if (!s.isFile() || s.uid !== BigInt(uid) || s.nlink !== 1n || (s.mode & 0o022n) !== 0n) {
     throw new Problem('unsafe-file',
@@ -168,8 +171,9 @@ export class PrivateIO {
   snapshot(path: string): FileImage | null {
     return this.read(path)?.image ?? null;
   }
-  assertImage(path: string, expected: FileImage | null): void {
-    if (!sameImage(this.snapshot(path), expected)) {
+  // `same` defaults to the directional retained compare; only a caller holding its own snapshot passes sameSnapshot.
+  assertImage(path: string, expected: FileImage | null, same = sameImage): void {
+    if (!same(this.snapshot(path), expected)) {
       throw new Problem('image-conflict',
         'The current file no longer matches the expected image.');
     }
@@ -263,9 +267,9 @@ export class PrivateIO {
     }
   }
   write(path: string, bytes: Buffer | string, expected: FileImage | null = this.snapshot(path),
-    mode = 0o600): FileImage {
+    mode = 0o600, same = sameImage): FileImage {
     const parents = this.guard.parents(path);
-    this.assertImage(path, expected);
+    this.assertImage(path, expected, same);
     const temporary = join(dirname(path), `.write-${randomUUID()}`);
     let fd: number | undefined;
     try {
@@ -278,7 +282,7 @@ export class PrivateIO {
       fd = undefined;
       this.hooks.beforeRename?.(path);
       this.guard.recheck(parents);
-      this.assertImage(path, expected);
+      this.assertImage(path, expected, same);
       renameSync(temporary, path);
       this.flushDirectory(dirname(path));
       return this.read(path)!.image;
@@ -295,9 +299,9 @@ export class PrivateIO {
       }
     }
   }
-  remove(path: string, expected: FileImage): void {
+  remove(path: string, expected: FileImage, same = sameImage): void {
     const parents = this.guard.parents(path);
-    this.assertImage(path, expected);
+    this.assertImage(path, expected, same);
     this.guard.recheck(parents);
     unlinkSync(path);
     this.flushDirectory(dirname(path));
@@ -344,8 +348,12 @@ export interface TreeEntry {
   changed: string;
   digest: string
 }
-export const sameTreeEntry = (a: TreeEntry, b: TreeEntry): boolean =>
-  sameDeviceField(a, b) && a.name === b.name && a.kind === b.kind && a.inode === b.inode && a.uid === b.uid && a.mode === b.mode && a.size === b.size && a.modified === b.modified && a.changed === b.changed && a.digest === b.digest;
+export const sameEntryBody = (a: TreeEntry, b: TreeEntry): boolean =>
+  a.name === b.name && a.kind === b.kind && a.inode === b.inode && a.uid === b.uid && a.mode === b.mode && a.size === b.size && a.modified === b.modified && a.changed === b.changed && a.digest === b.digest;
+export const sameTreeEntry = (a: TreeEntry, b: TreeEntry): boolean => sameDeviceField(a, b) && sameEntryBody(a, b);
+// Two manifests taken by this process (no reboot between): compared as in sameSnapshot.
+export const sameSnapshotManifest = (a: readonly TreeEntry[], b: readonly TreeEntry[]): boolean =>
+  a.length === b.length && a.every((e, i) => sameSnapshotDevice(e, b[i]!) && sameEntryBody(e, b[i]!));
 export const sameTreeManifest = (a: readonly TreeEntry[], b: readonly TreeEntry[]): boolean =>
   a.length === b.length && a.every((entry, i) => sameTreeEntry(entry, b[i]!));
 export function treeManifest(root: string, io: PrivateIO): TreeEntry[] {
