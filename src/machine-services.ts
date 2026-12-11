@@ -93,8 +93,10 @@ export function volumeUuidForPath(path: string, device: string, now = Date.now):
   const hit = volumeCache.get(device), at = now();
   if (hit && at >= hit.at && at - hit.at < VOLUME_TTL_MS) return hit.id;
   const opt = { encoding: 'utf8' as const, timeout: 3000, maxBuffer: 65536, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' } };
-  const df = spawnSync('/bin/df', ['-P', path], opt), fsDev = df.status === 0 ? df.stdout.trim().split('\n').at(-1)?.split(/\s+/)[0] : undefined;
-  const info = fsDev && /^\/dev\/disk\d+(?:s\d+)*$/.test(fsDev) ? spawnSync('/usr/sbin/diskutil', ['info', '-plist', fsDev], opt) : null;
+  // df follows a symlink to its target's volume: answer only if the reported mount is on `device`.
+  const df = spawnSync('/bin/df', ['-P', path], opt), row = df.status === 0 ? /^(\/dev\/disk\d+(?:s\d+)*)\s+\d+\s+\d+\s+\d+\s+\d+%\s+(\/.*)$/.exec(df.stdout.trim().split('\n').at(-1) ?? '') : null;
+  let onDevice = false; try { onDevice = !!row && String(statSync(row[2]!, { bigint: true }).dev) === device; } catch { onDevice = false; }
+  const info = onDevice ? spawnSync('/usr/sbin/diskutil', ['info', '-plist', row![1]!], opt) : null;
   const match = info?.status === 0 ? /<key>VolumeUUID<\/key>\s*<string>([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})<\/string>/.exec(info.stdout) : null;
   if (!match) return null; const id = match[1]!.toLowerCase(); volumeCache.set(device, { id, at }); return id;
 }

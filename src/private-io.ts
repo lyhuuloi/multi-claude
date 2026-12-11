@@ -40,8 +40,12 @@ export const digest = (bytes: Buffer | string): string => createHash('sha256').u
 // Directional: b is the recorded side. A recorded volume needs the same valid live volume; only an omitted one (legacy) compares st_dev.
 export const sameDeviceField = (a: { device: string; volume?: string | null }, b: { device: string; volume?: string | null }): boolean =>
   b.volume === undefined ? a.device === b.device : validVolume(b.volume) && a.volume === b.volume;
+const sameFile = (a: FileImage, b: FileImage): boolean => a.inode === b.inode && a.uid === b.uid && a.mode === b.mode && a.size === b.size && a.modified === b.modified && a.changed === b.changed && a.digest === b.digest;
 export const sameImage = (a: FileImage | null, b: FileImage | null): boolean =>
-  !a || !b ? a === b : sameDeviceField(a, b) && a.inode === b.inode && a.uid === b.uid && a.mode === b.mode && a.size === b.size && a.modified === b.modified && a.changed === b.changed && a.digest === b.digest;
+  !a || !b ? a === b : sameDeviceField(a, b) && sameFile(a, b);
+// Two snapshots taken by this process (no reboot between): st_dev is exact; a failed volume lookup on either is not evidence.
+export const sameSnapshot = (a: FileImage | null, b: FileImage | null): boolean =>
+  !a || !b ? a === b : a.device === b.device && sameFile(a, b);
 function regular(s: BigIntStats, uid: number): void {
   if (!s.isFile() || s.uid !== BigInt(uid) || s.nlink !== 1n || (s.mode & 0o022n) !== 0n) {
     throw new Problem('unsafe-file',
@@ -354,7 +358,7 @@ export function treeManifest(root: string, io: PrivateIO): TreeEntry[] {
     if (!kind) {
       throw new Problem('tree-kind', 'The tree contains an unsupported entry.');
     }
-    const device = String(s.dev), volume = volumeUuidForPath(path, device);
+    const device = String(s.dev), volume = volumeUuidForPath(kind === 'link' ? dirname(path) : path, device);
     result.push({
       name, kind, device, ...(volume ? { volume } : {}), inode: String(s.ino), uid: String(s.uid), mode: String(s.mode),
       size: String(s.size), modified: String(s.mtimeNs), changed: String(s.ctimeNs),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { lifecycleFixture } from './lifecycle-support.js';
 import { installProfile, profileFixture } from './support.js';
@@ -8,7 +8,7 @@ import { approveTree } from '../src/approved-tree.js';
 import { ChangeRecord } from '../src/change-records.js';
 import { sameVolumeDevice, volumeUuidForPath } from '../src/machine-services.js';
 import { CatalogSession } from '../src/profile-actions.js';
-import { PrivateIO, cleanSealedTree, sameDeviceField, sameImage, sameTreeManifest, treeManifest } from '../src/private-io.js';
+import { PrivateIO, cleanSealedTree, sameDeviceField, sameImage, sameSnapshot, sameTreeManifest, treeManifest } from '../src/private-io.js';
 
 const sandbox = () => profileFixture().home;
 
@@ -60,6 +60,10 @@ test('r1 P1s: a present recorded volume never falls back to st_dev, and a missin
   assert.equal(sameImage({ ...base, device: '7' }, { ...base, device: '7', volume: uuidA }), false);
   const entry = { name: '', kind: 'directory' as const, inode: '9', uid: '501', mode: '16832', size: '0', modified: '1', changed: '1', digest: '' };
   assert.equal(sameTreeManifest([{ ...entry, device: '7' }], [{ ...entry, device: '7', volume: uuidA }]), false);
+  assert.equal(sameDeviceField({ device: '7', volume: '' }, { device: '7', volume: '' }), false, 'equal but malformed volumes are refused');
+  // Two snapshots from this process compare st_dev; a failed volume lookup on one of them is no evidence.
+  assert.equal(sameSnapshot({ ...base, device: '7' }, { ...base, device: '7', volume: uuidA }), true);
+  assert.equal(sameSnapshot({ ...base, device: '8', volume: uuidA }, { ...base, device: '7', volume: uuidA }), false);
   // Legacy record (volume omitted) still compares st_dev only.
   assert.equal(sameDeviceField({ device: '7', volume: uuidA }, { device: '7' }), true);
   assert.equal(sameDeviceField({ device: '9', volume: uuidA }, { device: '7' }), false);
@@ -73,7 +77,24 @@ test('r1 P1: a cached volume UUID expires, so a reused st_dev is looked up again
   assert.equal(volumeUuidForPath(gone, device, () => 3_000), null, 'expired: looked up again, not reused');
   assert.equal(volumeUuidForPath(dir, device, () => 10_000), live);
   assert.equal(volumeUuidForPath(gone, device, () => 9_000), null, 'a clock that went back is not trusted');
-  assert.equal(volumeUuidForPath(gone, `${device}-other`, () => 10_000), null, 'failed lookups are not cached');
+  assert.equal(volumeUuidForPath(gone, device, () => 50_000), null);
+  assert.equal(volumeUuidForPath(dir, device, () => 50_001), live, 'a failed lookup is not cached');
+});
+
+test('pre-r2 P1: a symlink to another volume never answers or poisons the cache for its own st_dev', () => {
+  const dir = sandbox(), io = new PrivateIO(), tree = join(dir, 'stage');
+  mkdirSync(tree, { mode: 0o700 });
+  io.write(join(tree, 'c.txt'), Buffer.from('c\n'), null);
+  const target = '/System/Library', link = join(tree, 'b-link');
+  symlinkSync(target, link);
+  const device = String(lstatSync(link).dev);
+  if (existsSync(target) && String(statSync(target).dev) !== device) {
+    assert.equal(volumeUuidForPath(link, device, () => 70_000), null, 'df resolved the link to another volume');
+  }
+  const live = volumeUuidForPath(tree, device, () => 70_001);
+  assert.ok(live);
+  const manifest = treeManifest(tree, io);
+  assert.deepEqual([...new Set(manifest.map(e => e.volume))], [live], 'link entries carry the volume that holds the link');
 });
 
 test('retained FileImage survives reboot st_dev renumbering when volume UUID matches and refuses mismatch or missing volume on identical content', () => {
