@@ -89,14 +89,16 @@ const VOLUME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const validVolume = (value: unknown): value is string => typeof value === 'string' && VOLUME.test(value);
 // A reused st_dev may name another volume later, so a cached UUID lives only VOLUME_TTL_MS.
 const volumeCache = new Map<string, { id: string; at: number }>(), VOLUME_TTL_MS = 2000;
-export function volumeUuidForPath(path: string, device: string, now = Date.now): string | null {
+const opt = { encoding: 'utf8' as const, timeout: 3000, maxBuffer: 65536, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' } };
+type Run = (file: string, args: string[]) => { status: number | null; stdout: string };
+export function volumeUuidForPath(path: string, device: string, now = Date.now, run: Run = (f, a) => spawnSync(f, a, opt),
+  mountDevice = (m: string) => String(statSync(m, { bigint: true }).dev)): string | null {
   const hit = volumeCache.get(device), at = now();
   if (hit && at >= hit.at && at - hit.at < VOLUME_TTL_MS) return hit.id;
-  const opt = { encoding: 'utf8' as const, timeout: 3000, maxBuffer: 65536, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' } };
   // df follows a symlink to its target's volume: answer only if the reported mount is on `device`.
-  const df = spawnSync('/bin/df', ['-P', path], opt), row = df.status === 0 ? /^(\/dev\/disk\d+(?:s\d+)*)\s+\d+\s+\d+\s+\d+\s+\d+%\s+(\/.*)$/.exec(df.stdout.trim().split('\n').at(-1) ?? '') : null;
-  let onDevice = false; try { onDevice = !!row && String(statSync(row[2]!, { bigint: true }).dev) === device; } catch { onDevice = false; }
-  const info = onDevice ? spawnSync('/usr/sbin/diskutil', ['info', '-plist', row![1]!], opt) : null;
+  const df = run('/bin/df', ['-P', path]), row = df.status === 0 ? /^(\/dev\/disk\d+(?:s\d+)*)\s+\d+\s+\d+\s+\d+\s+\d+%\s+(\/.*)$/.exec(df.stdout.trim().split('\n').at(-1) ?? '') : null;
+  let onDevice = false; try { onDevice = !!row && mountDevice(row[2]!) === device; } catch { onDevice = false; }
+  const info = onDevice ? run('/usr/sbin/diskutil', ['info', '-plist', row![1]!]) : null;
   const match = info?.status === 0 ? /<key>VolumeUUID<\/key>\s*<string>([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})<\/string>/.exec(info.stdout) : null;
   if (!match) return null; const id = match[1]!.toLowerCase(); volumeCache.set(device, { id, at }); return id;
 }

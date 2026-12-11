@@ -6,7 +6,7 @@ import { lstatSync, rmdirSync, readdirSync, renameSync, readlinkSync, unlinkSync
 import { PrivateIO, sameDeviceField, sameImage, sameTreeEntry, sameTreeManifest, digest, treeManifest, cleanSealedTree } from './private-io.js';
 import type { Profile } from './profile-catalog.js';
 import type { FileImage, TreeEntry } from './private-io.js';
-import { sameVolumeDevice, volumeUuidForPath } from './machine-services.js';
+import { sameVolumeDevice } from './machine-services.js';
 import { canonicalLocation } from './location-guard.js';
 import { Problem, Exit, isMissing } from './outcomes.js';
 // Finder stores custom icons in this fixed metadata filename; it is never a selectable root.
@@ -173,7 +173,7 @@ export class ChangeRecord {
   pinRoot(path: string, device: string, inode: string, volume?: string): void {
     this.record.guards ??= [];
     if (!this.record.guards.some(value => value.path === path)) {
-      const vol = volume ?? volumeUuidForPath(path, device) ?? undefined;
+      const vol = volume ?? this.io.volume(path, device) ?? undefined;
       this.record.guards.push({ path, device, ...(vol ? { volume: vol } : {}), inode });
       this.persist();
     }
@@ -183,7 +183,7 @@ export class ChangeRecord {
       if (path === guard.path || path.startsWith(guard.path + '/')) {
         this.io.guard.chain(guard.path);
         const stat = lstatSync(guard.path, { bigint: true });
-        if (!sameVolumeDevice(guard.path, String(stat.dev), guard.device, guard.volume) || String(stat.ino) !== guard.inode) {
+        if (!sameVolumeDevice(guard.path, String(stat.dev), guard.device, guard.volume, this.io.volume) || String(stat.ino) !== guard.inode) {
           throw new Problem('guard-substituted', 'The operation root identity changed.', Exit.recovery);
         }
       }
@@ -355,7 +355,7 @@ export class ChangeRecord {
     this.createDirectory(dirname(path));
     this.persist();
     this.io.directory(path);
-    const stat = lstatSync(path, { bigint: true }), device = String(stat.dev), volume = volumeUuidForPath(path, device);
+    const stat = lstatSync(path, { bigint: true }), device = String(stat.dev), volume = this.io.volume(path, device);
     this.record.directories.push({ path, device, ...(volume ? { volume } : {}), inode: String(stat.ino) });
     this.refreshMoved(path);
     this.persist();
@@ -365,7 +365,7 @@ export class ChangeRecord {
     this.createDirectory(dirname(path));
     this.allow(path);
     this.persist();
-    const created = this.io.directoryExclusive(path), volume = volumeUuidForPath(path, created.device);
+    const created = this.io.directoryExclusive(path), volume = this.io.volume(path, created.device);
     this.record.directories.push({ path, device: created.device, ...(volume ? { volume } : {}), inode: created.inode });
     this.refreshMoved(path);
     this.persist();
@@ -644,7 +644,7 @@ export class ChangeRecord {
         try {
           this.io.guard.chain(directory.path);
           const stat = lstatSync(directory.path, { bigint: true });
-          if (!sameVolumeDevice(directory.path, String(stat.dev), directory.device, directory.volume) || String(stat.ino) !== directory.inode) {
+          if (!sameVolumeDevice(directory.path, String(stat.dev), directory.device, directory.volume, this.io.volume) || String(stat.ino) !== directory.inode) {
             throw new Problem('directory-conflict', 'An operation-created directory was substituted.');
           }
           rmdirSync(directory.path);
