@@ -485,7 +485,7 @@ export class HealthReview {
     const transaction = work.actions.begin(session, profile.id);
     transaction.bind(current, profile);
     const root = checkedRoot(current, 'code', work.io);
-    transaction.pinRoot(root.location, root.device, root.inode);
+    transaction.pinRoot(root);
     let committed = false;
     try {
       let changed = current.code!.runtime !== code.runtime || current.code!.cli !== code.cli;
@@ -623,6 +623,29 @@ export class HealthReview {
           work.out(`${profile.label}: skipped unsafe paths or blocked profile lock; other safe profiles `
             + `will be inspected.`);
           status = Exit.findings;
+        }
+      }
+      // Backfill: record the persistent volume of legacy roots whose recorded st_dev still verifies. A root
+      // renumbered before this ran fails verifyRoot and is never re-registered here.
+      if (!session.catalog.recoveryClaims.length) {
+        const next = structuredClone(session.catalog);
+        let recorded = 0;
+        for (const root of next.profiles.filter(value => safe.has(value.id)).flatMap(value => value.rootEvidence)
+          .filter(value => value.volume === undefined && present(value.location))) {
+          try {
+            verifyRoot(root, work.io);
+            const volume = work.io.volume(root.location, root.device);
+            if (volume) {
+              root.volume = volume;
+              recorded++;
+            }
+          } catch {
+            // Changed or renumbered: left as a legacy record.
+          }
+        }
+        if (recorded) {
+          session.commit(next);
+          work.out(`Recorded volume identity for ${recorded} root(s).`);
         }
       }
       for (const id of [...safe].sort()) {

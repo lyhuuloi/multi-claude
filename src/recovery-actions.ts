@@ -206,7 +206,7 @@ export class RecoveryActions {
         const location = moved?.to ?? profile.code.location;
         if (record.files.some(file => file.path.startsWith(location + '/'))) {
           const root = currentCodeRoot(profile);
-          transaction.pinRoot(root.location, root.device, root.inode);
+          transaction.pinRoot(root);
         }
       }
       let status: number;

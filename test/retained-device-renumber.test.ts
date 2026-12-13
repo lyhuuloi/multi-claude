@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { lifecycleFixture } from './lifecycle-support.js';
-import { installProfile, profileFixture } from './support.js';
+import { installProfile, profileFixture, save } from './support.js';
 import { approveTree } from '../src/approved-tree.js';
 import { ChangeRecord } from '../src/change-records.js';
 import type { OperationRecord } from '../src/change-records.js';
@@ -12,6 +12,8 @@ import { Exit } from '../src/outcomes.js';
 import { CatalogSession } from '../src/profile-actions.js';
 import { PrivateIO, cleanSealedTree, sameDeviceField, sameImage, sameSnapshot, sameSnapshotManifest, sameTreeManifest, treeManifest } from '../src/private-io.js';
 import type { TreeEntry } from '../src/private-io.js';
+import { readCatalog, validateCatalog, verifyRoot } from '../src/profile-catalog.js';
+import type { RootEvidence } from '../src/profile-catalog.js';
 
 const sandbox = () => profileFixture().home;
 
@@ -35,6 +37,16 @@ const withRenumberedDevice = (raw: string): string => transformOperation(raw, re
 const withoutVolume = (raw: string): string => transformOperation(raw, rec => {
   if ('volume' in rec) delete rec.volume;
 });
+
+type Roots = Parameters<typeof save>[0];
+const editRoots = (f: Roots, edit: (r: RootEvidence) => void) => {
+  const c = readCatalog(join(f.control, 'catalog.json'), f.io).catalog;
+  c.profiles.flatMap(p => p.rootEvidence).forEach(edit);
+  save(f, c);
+};
+const bump = (r: { device: string }) => { r.device = String(BigInt(r.device) + 2n); };
+const legacy = ({ volume: _v, ...r }: RootEvidence): RootEvidence => r;
+const identity = (e: { kind?: string }) => e.kind === 'root-identity';
 
 test('P1-1: sameVolumeDevice enforces recorded volume UUID even when st_dev is numerically equal', () => {
   const uuidA = '11111111-1111-4111-8111-111111111111';
@@ -290,7 +302,7 @@ test('T10 T-P21c: every volume lookup routes through io.volume, and cleanSealedT
   const recovery = join(dir, 'recovery'), root = join(dir, 'root'), sub = join(root, 'sub'), excl = join(root, 'excl'), file = join(root, 'f.json');
   [recovery, root].forEach(d => mkdirSync(d, { mode: 0o700 }));
   const o = ChangeRecord.begin(io, recovery, [sub, excl, file], () => {}, null), s = lstatSync(root, { bigint: true });
-  assert.ok(via(() => o.pinRoot(root, String(s.dev), String(s.ino))).includes(root), 'pinRoot');
+  assert.ok(via(() => o.pinRoot({ location: root, device: String(s.dev), inode: String(s.ino) })).includes(root), 'pinRoot');
   assert.ok(via(() => o.createDirectory(sub)).includes(sub), 'createDirectory');
   assert.ok(via(() => o.createExclusiveDirectory(excl)).includes(excl), 'createExclusiveDirectory');
   assert.ok(via(() => o.write(file, '{}\n')).includes(root), 'checkGuards');
@@ -343,7 +355,7 @@ test('T8b: a loaded record can still pin its root and finish', () => {
   const op = ChangeRecord.begin(io, recovery, [file], () => {}, null);
   op.write(file, '{}\n');
   const loaded = ChangeRecord.loadApplication(io, op.directory, null, p => p.startsWith(dir), () => {});
-  loaded.pinRoot(dir, '1', '1');
+  loaded.pinRoot({ location: dir, device: '1', inode: '1' });
   assert.equal(loaded.finish(), Exit.ok);
   assert.equal(existsSync(op.directory), false);
 });
@@ -418,7 +430,7 @@ test('retained ChangeRecord guards, directories, files, and moved trees recover 
 
   const destFile = join(dest, 'nested-edit.json');
   const op = ChangeRecord.begin(io, recovery, [targetFile, stage, dest, destFile, sub], () => {}, null);
-  op.pinRoot(root, String(rootStat.dev), String(rootStat.ino), rootVol!);
+  op.pinRoot({ location: root, device: String(rootStat.dev), inode: String(rootStat.ino), volume: rootVol! });
   op.createDirectory(sub);
   op.write(targetFile, Buffer.from('{"a":1}\n'));
   op.createStaging(stage);
@@ -442,8 +454,9 @@ test('retained ChangeRecord guards, directories, files, and moved trees recover 
 
 test('P1-2: RecoveryActions recovers a pre-upgrade base-format moved Code tree whose move.expected lacks volume', async () => {
   const f = lifecycleFixture();
-  const first = installProfile(f, 'first');
-  const root = first.rootEvidence.find(value => value.role === 'code')!;
+  installProfile(f, 'first');
+  editRoots(f, r => { delete r.volume; }); // registered before the upgrade too
+  const first = f.profile('first'), root = first.rootEvidence.find(value => value.role === 'code')!;
   const origSettings = join(first.code!.location, 'settings.json');
   f.put(origSettings, '{"clean":true}\n');
   const movedTo = join(f.data, 'renamed/code');
@@ -453,7 +466,7 @@ test('P1-2: RecoveryActions recovers a pre-upgrade base-format moved Code tree w
   const transaction = ChangeRecord.begin(f.io, join(f.control, 'recovery'), [root.location, movedTo, origSettings, movedSettings], session.inventory, first.id);
   transaction.bind(first, renamed);
   transaction.createDirectory(join(f.data, 'renamed'));
-  transaction.pinRoot(root.location, root.device, root.inode);
+  transaction.pinRoot(root);
   transaction.moveTree(root.location, movedTo, true, approveTree(root.location, f.io));
   transaction.write(movedSettings, '{"interrupted":"partial"}');
 
@@ -469,4 +482,37 @@ test('P1-2: RecoveryActions recovers a pre-upgrade base-format moved Code tree w
   const restored = JSON.parse(readFileSync(origSettings, 'utf8'));
   assert.equal(restored.clean, true);
   assert.equal(restored.interrupted, undefined);
+});
+
+// PR 2b: RootEvidence.volume.
+test('T-R1 T-R2: every registration site records the volume of its root; doctor is clean after a renumber', async () => {
+  const f = lifecycleFixture();
+  assert.equal((await f.addPaired()).code, 0);
+  const roots = f.profile().rootEvidence;
+  assert.deepEqual(roots.map(r => r.role).sort(), ['code', 'copy', 'desktop', 'launcher', 'policy']);
+  for (const r of roots) assert.ok(validVolume(r.volume) && r.volume === f.io.volume(r.location, r.device), r.role);
+  editRoots(f, bump);
+  const doctor = await f.invoke(['doctor'], null);
+  for (const role of ['code', 'desktop', 'launcher', 'copy']) assert.match(doctor.text, new RegExp(`studio: ${role} identity, parent trust`));
+  assert.doesNotMatch(doctor.text, /does not match its registration|replaced outside/);
+});
+
+test('T-R1 T-R3: a root records its volume, verifies after st_dev is renumbered, and otherwise fails closed', () => {
+  const f = profileFixture(), root = installProfile(f).rootEvidence[0]!, other = '11111111-1111-4111-8111-111111111111';
+  assert.ok(validVolume(root.volume) && root.volume === f.io.volume(root.location, root.device), 'recordRoot');
+  const moved = { ...root, device: String(BigInt(root.device) + 2n) };
+  assert.throws(() => verifyRoot(legacy(moved), f.io), identity, 'legacy still compares st_dev');
+  verifyRoot(legacy(root), f.io);
+  verifyRoot(moved, f.io);
+  assert.throws(() => verifyRoot({ ...root, volume: other }, f.io), identity, 'another volume on the same st_dev');
+  assert.throws(() => verifyRoot(root, new PrivateIO(f.io.guard, { volume: () => null })), identity, 'failed live lookup');
+  renameSync(root.location, root.location + '-old');
+  mkdirSync(root.location, { mode: 0o700 });
+  writeFileSync(join(root.location, '.bcm-root.json'), readFileSync(join(root.location + '-old', '.bcm-root.json')), { mode: 0o600 });
+  assert.throws(() => verifyRoot(root, f.io), identity, 'substituted directory with a copied receipt');
+  const c = readCatalog(join(f.control, 'catalog.json'), f.io).catalog;
+  for (const bad of ['', 'ABCDEF01-1111-4111-8111-111111111111', 'not-a-uuid']) {
+    c.profiles[0]!.rootEvidence[0]!.volume = bad;
+    assert.throws(() => validateCatalog(c), (e: { kind?: string }) => e.kind === 'catalog-schema', bad);
+  }
 });

@@ -13,6 +13,7 @@ import {
   validateLocations,
   validCommand,
   verifyRoot,
+  withVolume,
 } from './profile-catalog.js';
 import type { Catalog, Profile, RootEvidence } from './profile-catalog.js';
 import {
@@ -214,7 +215,7 @@ export class ProfileActions {
     const census = await this.census(catalog.profiles);
     const findings = synchronizeFences(catalog, this.where.control, this.io, (path, bytes, expected, root) => {
       verifyRoot(root, this.io);
-      transaction.pinRoot(root.location, root.device, root.inode);
+      transaction.pinRoot(root);
       transaction.allow(path);
       transaction.write(path, bytes, undefined, expected);
     }, profile => {
@@ -314,6 +315,7 @@ export class ProfileActions {
       installationKey: catalog.installationKey,
       profileId: profile.id,
       nonce,
+      ...withVolume(this.io.volume(location, String(stat.dev))),
     };
   }
   async prepareCode(session: CatalogSession, selectedLabel: string, profileId?: string): Promise<CodePlan | null> {

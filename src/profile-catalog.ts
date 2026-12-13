@@ -5,6 +5,7 @@ import { canonicalLocation, protectedPath, refuseOverlap, baselineLocations } fr
 import { PrivateIO } from './private-io.js';
 import type { FileImage } from './private-io.js';
 import { Problem, Exit } from './outcomes.js';
+import { sameVolumeDevice, validVolume } from './machine-services.js';
 // The catalog format id keeps the tool's first name so existing registries stay readable.
 export const formatTag = 'ben-claude-multi/catalog@1';
 export type RootRole = 'code' | 'desktop' | 'policy' | 'launcher' | 'copy';
@@ -16,8 +17,17 @@ export interface RootEvidence {
   role: RootRole;
   installationKey: string;
   profileId: string;
-  nonce: string
+  nonce: string;
+  // Persistent APFS volume UUID; st_dev may be renumbered across a reboot. Omitted on legacy records (st_dev compare).
+  volume?: string
 }
+const ROOT_FIELDS = ['location', 'uid', 'device', 'inode', 'role', 'installationKey', 'profileId', 'nonce'] as const;
+// A failed lookup registers the root as legacy.
+export const withVolume = (volume: string | null): { volume?: string } => volume ? { volume } : {};
+// Directional: `recorded` is the retained snapshot. Device and nonce always compare; a recorded volume must match.
+export const sameRootIdentity = (current?: RootEvidence, recorded?: RootEvidence): boolean => !!current && !!recorded
+  && ROOT_FIELDS.every(key => current[key] === recorded[key])
+  && (recorded.volume === undefined || current.volume === recorded.volume);
 export interface CodeSurface {
   location: string;
   shell: 'zsh' | 'bash' | 'fish';
@@ -176,11 +186,12 @@ export function validateCatalog(value: unknown): Catalog {
     const roles = new Set<string>();
     for (const r of p.rootEvidence) {
       requireValue(object(r));
-      fields(r, 'location uid device inode role installationKey profileId nonce');
+      fields(r, ROOT_FIELDS.join(' ') + ' volume');
       path(r.location);
       requireValue(Number.isSafeInteger(r.uid) && Number(r.uid) >= 0 && text(r.device) && /^\d+$/.test(r.device) &&
         text(r.inode) && /^\d+$/.test(r.inode) && choices(r.role, ['code', 'desktop', 'policy',
-          'launcher', 'copy']) && r.installationKey === value.installationKey && r.profileId === p.id && uuid(r.nonce));
+          'launcher', 'copy']) && r.installationKey === value.installationKey && r.profileId === p.id && uuid(r.nonce)
+        && (r.volume === undefined || validVolume(r.volume)));
       requireValue(text(r.role) && !roles.has(r.role));
       roles.add(r.role);
       requireValue(r.role === 'code' ? p.code !== null : p.desktop !== null);
@@ -299,7 +310,8 @@ export function recordRoot(location: string, role: RootRole, installationKey: st
     nonce: randomUUID(),
     uid: Number(s.uid),
     device: String(s.dev),
-    inode: String(s.ino)
+    inode: String(s.ino),
+    ...withVolume(io.volume(location, String(s.dev)))
   };
   io.write(join(role === 'copy' ? dirname(location) : location, role === 'copy' ? '.bcm-copy.json' :
     '.bcm-root.json'), JSON.stringify({ installationKey, profileId, role, nonce: evidence.nonce }), null);
@@ -308,7 +320,8 @@ export function recordRoot(location: string, role: RootRole, installationKey: st
 export function verifyRoot(r: RootEvidence, io: PrivateIO): void {
   io.guard.chain(r.location);
   const s = lstatSync(r.location, { bigint: true });
-  if (canonicalLocation(r.location) !== r.location || Number(s.uid) !== r.uid || String(s.dev) !== r.device ||
+  if (canonicalLocation(r.location) !== r.location || Number(s.uid) !== r.uid ||
+    !sameVolumeDevice(r.location, String(s.dev), r.device, r.volume, io.volume) ||
     String(s.ino) !== r.inode) {
     throw new Problem('root-identity',
       'The profile root identity does not match its registration.');

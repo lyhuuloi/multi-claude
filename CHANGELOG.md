@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Profile roots survive a macOS reboot. APFS renumbers `st_dev` at boot, so every registered root
+  used to fail with "The profile root identity does not match its registration" until the catalog
+  was edited. Roots now record their persistent APFS volume UUID and verify against it; uid, inode,
+  canonical path and receipt nonce are still required, and a failed volume lookup still refuses.
+  Upgrade: run `multi-claude doctor --apply` once (every other command prompts for it until then);
+  it records the volume of each root whose recorded `st_dev` still verifies. A root already
+  renumbered before that run is left unchanged and still refuses: re-register it, or restore its
+  recorded device by hand after checking that its inode and `.bcm-root.json` receipt match, then
+  run `doctor --apply`. Once a volume is recorded, older builds refuse the catalog
+  (`catalog-schema`), so upgrade every profile's command to this build first. Roots with a volume
+  run `df` and `diskutil` on each verification.
+
 - Documented how to manually bring Desktop Code-tab sessions to another account in the same profile.
 
 - The interactive `add` target menu now lists Terminal, Desktop, then Paired, and defaults

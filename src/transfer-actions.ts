@@ -93,9 +93,7 @@ export class TransferActions {
           }
           transaction.moveTree(staged, installed);
           await work.actions.checkpoint('transfer-extension-installed');
-          checkedRoot(target, 'desktop', work.io);
-          transaction.pinRoot(targetRoot, String(checkedRoot(target, 'desktop', work.io).device),
-            checkedRoot(target, 'desktop', work.io).inode);
+          transaction.pinRoot(checkedRoot(target, 'desktop', work.io));
           transaction.allow(settings);
           work.io.assertImage(settings, prior?.image ?? null);
           if (bytes) {
@@ -130,7 +128,7 @@ export class TransferActions {
           await work.idle(target);
           const selected = chosenConnectors.map(index => connectors[index]!);
           const root = checkedRoot(target, 'desktop', work.io);
-          transaction.pinRoot(root.location, root.device, root.inode);
+          transaction.pinRoot(root);
           const result = mergeConnectors(sourceRoot, targetRoot, selected, transaction, work.io);
           const updated = structuredClone(target);
           if (result.copied.length) {
