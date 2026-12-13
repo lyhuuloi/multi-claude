@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { join, dirname, basename } from 'node:path';
 import { lstatSync, rmdirSync, readdirSync, renameSync, readlinkSync, unlinkSync } from 'node:fs';
 import { PrivateIO, sameDeviceField, sameEntryBody, sameImage, sameSnapshot, sameSnapshotDevice, sameSnapshotManifest, sameTreeManifest, digest, treeManifest, cleanSealedTree } from './private-io.js';
-import type { Profile } from './profile-catalog.js';
+import type { Profile, RootEvidence } from './profile-catalog.js';
 import type { FileImage, TreeEntry } from './private-io.js';
 import { sameVolumeDevice } from './machine-services.js';
 import { canonicalLocation } from './location-guard.js';
@@ -183,10 +183,12 @@ export class ChangeRecord {
       !activeRoots.some(root => root.startsWith(directory.path + '/')));
     this.persist();
   }
-  pinRoot(path: string, device: string, inode: string, volume?: string): void {
+  // A registered volume pins across a reboot; a legacy root is looked up only on its recorded st_dev.
+  pinRoot(root: Pick<RootEvidence, 'location' | 'device' | 'inode' | 'volume'>): void {
+    const { location: path, device, inode } = root;
     this.record.guards ??= [];
     if (!this.record.guards.some(value => value.path === path)) {
-      const vol = volume ?? this.io.volume(path, device) ?? undefined;
+      const vol = root.volume ?? this.io.volume(path, device) ?? undefined;
       this.record.guards.push({ path, device, ...(vol ? { volume: vol } : {}), inode });
       this.persist();
     }

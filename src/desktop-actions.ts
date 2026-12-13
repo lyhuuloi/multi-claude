@@ -184,7 +184,7 @@ export class DesktopActions {
         if (created && (data.device !== created.device || data.inode !== created.inode || data.uid !== created.uid)) {
           throw new Problem('desktop-creation', 'The new Desktop root differs from its exclusive creation.');
         }
-        transaction.pinRoot(location, data.device, data.inode);
+        transaction.pinRoot({ ...data, location });
         transaction.allow(join(location, '.bcm-root.json'));
         checkAdoption();
         transaction.write(join(location, '.bcm-root.json'), rootReceipt(data));

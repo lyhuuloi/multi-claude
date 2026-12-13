@@ -8,7 +8,8 @@ import type { FileImage } from './private-io.js';
 import { ChangeRecord } from './change-records.js';
 import { CatalogSession } from './profile-actions.js';
 import { canonicalLocation } from './location-guard.js';
-import { verifyRoot, uuid } from './profile-catalog.js';
+import { verifyRoot, uuid, withVolume, sameRootIdentity } from './profile-catalog.js';
+import { validVolume } from './machine-services.js';
 import type { Profile, RootEvidence } from './profile-catalog.js';
 import { verifyClaude, compareVersions } from './claude-authenticity.js';
 import type { DesktopServices } from './desktop-services.js';
@@ -87,7 +88,11 @@ export class ApplicationVault {
           const journal = this.io.read(this.journal);
           if (canonicalLocation(this.application) === evidence.location && stat.isDirectory()
             && !stat.isSymbolicLink() && Number(stat.uid) === evidence.uid && evidence.uid === this.io.guard.uid
-            && (String(stat.dev) !== evidence.device || String(stat.ino) !== evidence.inode)
+            // A recorded volume replaces the st_dev test; a failed live lookup refuses before any inode test.
+            && (evidence.volume === undefined
+              ? String(stat.dev) !== evidence.device || String(stat.ino) !== evidence.inode
+              : (live => live !== null && (live !== evidence.volume || String(stat.ino) !== evidence.inode))(
+                this.io.volume(this.application, String(stat.dev))))
             && Number(parent.uid) === this.io.guard.uid && (parent.mode & 0o777n) === 0o700n
             && this.copyReceipt(evidence)
             && (refresh ? sameImage(journal?.image ?? null, refresh) : !journal)) {
@@ -153,7 +158,8 @@ export class ApplicationVault {
         if (evidence.location !== this.application || evidence.role !== 'copy'
           || evidence.installationKey !== record.installationKey || evidence.profileId !== record.profileId
           || evidence.uid !== this.io.guard.uid || !uuid(evidence.nonce)
-          || !/^\d+$/.test(evidence.device) || !/^\d+$/.test(evidence.inode)) {
+          || !/^\d+$/.test(evidence.device) || !/^\d+$/.test(evidence.inode)
+          || (evidence.volume !== undefined && !validVolume(evidence.volume))) {
           throw new Error('Invalid installed copy evidence');
         }
       }
@@ -179,10 +185,11 @@ export class ApplicationVault {
     }
     // The catalog commit can precede publication of the committed journal phase.
     const registered = this.profile.rootEvidence.find(value => value.role === 'copy');
-    const committed = record.phase === 'committed' || (record.evidence !== undefined
-      && JSON.stringify(record.evidence) === JSON.stringify(registered));
+    const current = record.evidence !== undefined && sameRootIdentity(registered, record.evidence);
+    const committed = record.phase === 'committed' || current;
     if (committed && record.evidence) {
-      verifyRoot(record.evidence, this.io);
+      // A backfilled catalog entry carries the volume the legacy journal lacks: verify that one.
+      verifyRoot(current ? registered! : record.evidence, this.io);
     }
     try {
       lstatSync(record.operation);
@@ -311,7 +318,7 @@ export class ApplicationVault {
     );
     transaction.bind(this.profile, this.profile);
     const root = this.profile.rootEvidence.find(value => value.role === 'copy')!;
-    transaction.pinRoot(root.location, root.device, root.inode);
+    transaction.pinRoot(root);
     const icon = join(this.application, 'Icon\r');
     transaction.allow(icon);
     try {
@@ -430,6 +437,7 @@ export class ApplicationVault {
         location: this.application, role: 'copy', uid: Number(stat.uid),
         device: String(stat.dev), inode: String(stat.ino),
         installationKey: this.session.catalog.installationKey, profileId: this.profile.id, nonce: randomUUID(),
+        ...withVolume(this.io.volume(this.application, String(stat.dev))),
       };
       const receipt = join(this.parent, '.bcm-copy.json');
       transaction.allow(receipt);

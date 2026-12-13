@@ -1245,7 +1245,7 @@ test('S27 S29 fence writes preserve settings edited after inspection and report 
   const transaction = ChangeRecord.begin(f.io, join(f.control, 'recovery'), [], () => {}, own.id);
   const findings = synchronizeFences(catalog(f), f.control, f.io, (path, bytes, expected, root) => {
     file(f, path, '{"user":"concurrent edit"}');
-    transaction.pinRoot(root.location, root.device, root.inode);
+    transaction.pinRoot(root);
     transaction.allow(path);
     transaction.write(path, bytes, undefined, expected);
   }, () => {});

@@ -122,7 +122,7 @@ test('S27 S32 shared protection recovery accepts verified current Code guards fo
   const session = new CatalogSession(f.io, f.control);
   const transaction = ChangeRecord.begin(f.io, join(f.control, 'recovery'), [], session.inventory, null);
   transaction.bind(null, null);
-  transaction.pinRoot(root.location, root.device, root.inode);
+  transaction.pinRoot(root);
   transaction.allow(settings);
   transaction.write(settings, '{"interrupted":"partial protection write"}');
   const id = transaction.directory.split('/').at(-1)!;

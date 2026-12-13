@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { canonicalLocation } from './location-guard.js';
 import { PrivateIO, treeManifest } from './private-io.js';
 import type { Catalog, Profile, RootEvidence, RootRole } from './profile-catalog.js';
-import { verifyRoot } from './profile-catalog.js';
+import { verifyRoot, withVolume } from './profile-catalog.js';
 import type { ChangeRecord } from './change-records.js';
 import { isMissing, Problem } from './outcomes.js';
 export function present(path: string): boolean {
@@ -26,6 +26,7 @@ export function evidence(
   return {
     location: canonicalLocation(path), role, uid: Number(stat.uid), device: String(stat.dev), inode: String(stat.ino),
     installationKey: catalog.installationKey, profileId: profile.id, nonce: randomUUID(),
+    ...withVolume(io.volume(path, String(stat.dev))),
   };
 }
 export function rootReceipt(root: RootEvidence, tint?: string): string {
@@ -61,7 +62,7 @@ export function updateLauncher(
   built: string, installed: string, root: RootEvidence, transaction: ChangeRecord, io: PrivateIO,
 ): void {
   verifyRoot(root, io);
-  transaction.pinRoot(root.location, root.device, root.inode);
+  transaction.pinRoot(root);
   const entries = treeManifest(built, io);
   if (entries.some(entry => entry.kind === 'link')) {
     throw new Problem('launcher-link', 'Generated launcher staging contains a link.');
