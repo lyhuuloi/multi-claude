@@ -629,23 +629,33 @@ export class HealthReview {
       // renumbered before this ran fails verifyRoot and is never re-registered here.
       if (!session.catalog.recoveryClaims.length) {
         const next = structuredClone(session.catalog);
-        let recorded = 0;
+        let recorded = 0, unavailable = 0;
         for (const root of next.profiles.filter(value => safe.has(value.id)).flatMap(value => value.rootEvidence)
-          .filter(value => value.volume === undefined && present(value.location))) {
+          .filter(value => value.volume === undefined)) {
           try {
-            verifyRoot(root, work.io);
-            const volume = work.io.volume(root.location, root.device);
-            if (volume) {
-              root.volume = volume;
-              recorded++;
+            if (!present(root.location)) {
+              continue;
             }
+            verifyRoot(root, work.io);
           } catch {
-            // Changed or renumbered: left as a legacy record.
+            continue; // Changed, renumbered or unreadable: left as a legacy record and reported by the audit.
+          }
+          const volume = work.io.volume(root.location, root.device);
+          if (volume) {
+            root.volume = volume;
+            recorded++;
+          } else {
+            unavailable++;
           }
         }
         if (recorded) {
           session.commit(next);
           work.out(`Recorded volume identity for ${recorded} root(s).`);
+        }
+        if (unavailable) {
+          // Keep the upgrade notice: these roots still fail after the next reboot.
+          work.out(`Volume identity unavailable for ${unavailable} root(s); they still depend on st_dev.`);
+          status ||= Exit.findings;
         }
       }
       for (const id of [...safe].sort()) {

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { lifecycleFixture } from './lifecycle-support.js';
 import { healthFixture } from './health-support.js';
-import { installProfile, save } from './support.js';
+import { spawnSync } from 'node:child_process';
+import { dirname } from 'node:path';
+import { installProfile, repo, save } from './support.js';
 import { validVolume } from '../src/machine-services.js';
 import { readCatalog, sameRootIdentity, verifyRoot } from '../src/profile-catalog.js';
 import type { Catalog, RootEvidence } from '../src/profile-catalog.js';
@@ -128,7 +131,34 @@ test('T-B5: a failed volume lookup records nothing', async () => {
   failLookups(f.io);
   const applied = await f.invoke(['doctor', '--apply'], null);
   assert.doesNotMatch(applied.text, /Recorded volume identity/);
+  assert.match(applied.text, /Volume identity unavailable for 1 root\(s\)/);
+  assert.notEqual(applied.code, 0, 'the upgrade is not recorded as fully applied');
+  assert.match(applied.text, /Maintenance was not recorded as fully applied/);
   assert.equal(readFileSync(file(f), 'utf8').includes('"volume"'), false);
+});
+
+test('T-B4: a pending recovery claim blocks the whole backfill', async () => {
+  const f = lifecycleFixture();
+  const own = installProfile(f, 'first');
+  installProfile(f, 'second');
+  const c = load(f);
+  c.profiles.flatMap(p => p.rootEvidence).forEach(strip);
+  c.recoveryClaims.push({ operationId: randomUUID(), profileId: own.id, location: '/Users/synthetic/new' });
+  save(f, c);
+  await f.invoke(['doctor', '--apply'], null);
+  assert.deepEqual(roots(f).map(r => r.volume), [undefined, undefined]);
+});
+
+test('T-P22: after a renumber, doctor --apply still writes under a pinned volume-recorded root', async () => {
+  const f = healthFixture();
+  assert.equal((await f.addPaired()).code, 0);
+  editRoots(f, renumber);
+  const root = f.profile().code!.location, baseline = join(f.home, '.claude'), path = join(root, 'settings.json');
+  f.put(join(root, 'hook'), 'copied setup');
+  f.put(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), hooks: { command: baseline + '/hook' } }));
+  const result = await f.invoke(['doctor', '--apply'], null);
+  assert.doesNotMatch(result.text, /skipped Code repair/, result.text);
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).hooks.command, root + '/hook');
 });
 
 test('T-K1: a volume-recorded copy whose live lookup fails is refused, never displaced', async () => {
@@ -144,4 +174,37 @@ test('T-K1: a volume-recorded copy whose live lookup fails is refused, never dis
   const displaced = existsSync(recovery) ? readdirSync(recovery).filter(n => n.startsWith('displaced-')) : [];
   assert.deepEqual(displaced, []);
   assert.ok(existsSync(join(copy, 'Contents/Info.plist')), 'the copy stays in place');
+});
+
+test('T-K1b: a replaced copy (new inode) whose volume lookup fails is refused, never displaced', async () => {
+  const f = healthFixture();
+  assert.equal((await f.addDesktop()).code, 0);
+  const copy = f.application();
+  renameSync(copy, join(f.home, 'original-Claude.app'));
+  cpSync(f.source, copy, { recursive: true });
+  failLookups(f.io, copy);
+  await f.invoke(['doctor', '--apply'], []);
+  const recovery = join(f.control, 'recovery');
+  const displaced = existsSync(recovery) ? readdirSync(recovery).filter(n => n.startsWith('displaced-')) : [];
+  assert.deepEqual(displaced, []);
+  assert.ok(existsSync(join(copy, 'Contents/Info.plist')), 'the replacement stays for review');
+});
+
+test('T-C2: committed refresh recovery verifies the backfilled catalog copy, not the legacy journal', async () => {
+  const f = healthFixture();
+  assert.equal((await f.addPaired()).code, 0);
+  f.put(join(f.source, 'Contents/Info.plist'), '4.30.0');
+  const child = spawnSync(process.execPath, [join(repo, 'dist/test/lifecycle-crash-worker.js'), f.home, 'open',
+    'copy-cleaned'], { env: f.env, encoding: 'utf8', timeout: 30000, maxBuffer: 65536 });
+  assert.equal(child.status, 89, child.stderr);
+  const inspect = f.services.identities.inspect;
+  f.services.identities.inspect = async pid => pid === child.pid ? { state: 'dead' } : inspect(pid);
+  const journal = join(dirname(f.application()), 'refresh.json');
+  const record = JSON.parse(readFileSync(journal, 'utf8')) as { evidence?: RootEvidence };
+  assert.ok(record.evidence?.volume, 'the interrupted refresh left committed evidence');
+  delete record.evidence!.volume; // as written by a pre-upgrade build
+  f.put(journal, JSON.stringify(record));
+  failLookups(f.io, f.application());
+  await f.invoke(['open-profile', 'studio'], null);
+  assert.ok(existsSync(journal), 'an unverifiable copy keeps its journal');
 });

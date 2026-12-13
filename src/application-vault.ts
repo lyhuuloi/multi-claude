@@ -88,10 +88,11 @@ export class ApplicationVault {
           const journal = this.io.read(this.journal);
           if (canonicalLocation(this.application) === evidence.location && stat.isDirectory()
             && !stat.isSymbolicLink() && Number(stat.uid) === evidence.uid && evidence.uid === this.io.guard.uid
-            // A recorded volume decides the device; a failed live lookup refuses instead of displacing.
-            && (String(stat.ino) !== evidence.inode || (evidence.volume === undefined
-              ? String(stat.dev) !== evidence.device
-              : (live => live !== null && live !== evidence.volume)(this.io.volume(this.application, String(stat.dev)))))
+            // A recorded volume replaces the st_dev test; a failed live lookup refuses before any inode test.
+            && (evidence.volume === undefined
+              ? String(stat.dev) !== evidence.device || String(stat.ino) !== evidence.inode
+              : (live => live !== null && (live !== evidence.volume || String(stat.ino) !== evidence.inode))(
+                this.io.volume(this.application, String(stat.dev))))
             && Number(parent.uid) === this.io.guard.uid && (parent.mode & 0o777n) === 0o700n
             && this.copyReceipt(evidence)
             && (refresh ? sameImage(journal?.image ?? null, refresh) : !journal)) {
@@ -184,10 +185,11 @@ export class ApplicationVault {
     }
     // The catalog commit can precede publication of the committed journal phase.
     const registered = this.profile.rootEvidence.find(value => value.role === 'copy');
-    const committed = record.phase === 'committed' || (record.evidence !== undefined
-      && sameRootIdentity(registered, record.evidence));
+    const current = record.evidence !== undefined && sameRootIdentity(registered, record.evidence);
+    const committed = record.phase === 'committed' || current;
     if (committed && record.evidence) {
-      verifyRoot(record.evidence, this.io);
+      // A backfilled catalog entry carries the volume the legacy journal lacks: verify that one.
+      verifyRoot(current ? registered! : record.evidence, this.io);
     }
     try {
       lstatSync(record.operation);
